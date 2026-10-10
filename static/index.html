@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Chatroom</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <div id="app" class="app-shell" hidden>
+      <p id="appError" class="app-error" role="status" aria-live="polite" hidden></p>
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-heading">
+          <a class="brand" href="/" aria-label="Chatroom home">
+            <span class="brand-mark small" aria-hidden="true">C</span>
+            <span>Chatroom</span>
+          </a>
+          <button id="newRoomButton" class="new-chat-button" type="button" aria-label="Create a chatroom">
+            <span aria-hidden="true">+</span>
+            <span>New chatroom</span>
+          </button>
+        </div>
+        <p class="section-label">Chatrooms</p>
+        <nav id="roomList" class="room-list" aria-label="Chatrooms"></nav>
+        <div class="sidebar-footer">
+          <span>Local workspace</span>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <section id="welcomeView" class="welcome-view">
+          <div class="welcome-content">
+            <div class="welcome-mark" aria-hidden="true">C</div>
+            <p class="eyebrow">Your local AI workspace</p>
+            <h1>Start a chatroom</h1>
+            <p class="muted">Create a room, add Codex or Pi agents, then mention them with @name.</p>
+            <button id="welcomeNewButton" class="primary-button" type="button">Create a chatroom</button>
+          </div>
+        </section>
+
+        <section id="conversationView" class="conversation-view" hidden>
+          <header class="conversation-header">
+            <button id="mobileMenuButton" class="icon-button mobile-menu" type="button" aria-label="Open chatroom list">☰</button>
+            <div class="conversation-title-wrap">
+              <h1 id="conversationTitle">Chatroom</h1>
+              <p class="conversation-subtitle">Shared room conversation</p>
+            </div>
+          </header>
+
+          <section class="members-panel" aria-label="Chatroom agents">
+            <div class="members-heading">
+              <span class="section-label">Agents in this room</span>
+              <button id="newAgentButton" class="small-action-button" type="button">+ Add agent</button>
+            </div>
+            <div id="agentList" class="agent-list"></div>
+          </section>
+
+          <button id="loadOlderButton" class="load-older-button" type="button" hidden>Load earlier messages</button>
+          <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+          <p id="streamError" class="stream-error" role="status" aria-live="polite"></p>
+          <form id="composeForm" class="composer">
+            <div id="mentionMenu" class="mention-menu" role="listbox" aria-label="Agent suggestions" hidden></div>
+            <div id="quoteDraft" class="quote-draft" hidden>
+              <div class="quote-draft-copy">
+                <div class="quote-draft-label">Quoting <span id="quoteDraftAuthor"></span></div>
+                <p id="quoteDraftText" class="quote-draft-text"></p>
+              </div>
+              <button id="clearQuoteButton" class="quote-draft-remove" type="button" aria-label="Remove quoted message">×</button>
+            </div>
+            <div class="composer-box">
+              <textarea id="messageInput" rows="1" maxlength="20000" placeholder="Type @ to choose agents" aria-label="Message chatroom agents"></textarea>
+              <button id="stopButton" class="stop-button" type="button" hidden disabled>Stop</button>
+              <button id="sendButton" class="send-button" type="submit" aria-label="Send message">
+                <span aria-hidden="true">↑</span>
+              </button>
+            </div>
+            <p id="composerNote" class="composer-note"></p>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="roomDialog" class="agent-dialog">
+      <form id="roomForm">
+        <p class="eyebrow">Chatroom settings</p>
+        <h2 id="roomDialogTitle">Create a chatroom</h2>
+        <label for="roomNameInput">Name</label>
+        <input id="roomNameInput" name="name" type="text" maxlength="80" required autocomplete="off">
+        <div class="room-setting-field">
+          <label for="maxAgentFanoutInput">Max agents per message</label>
+          <input id="maxAgentFanoutInput" name="maxAgentFanout" type="number" min="1" max="16" step="1" value="4" required>
+          <p class="room-setting-help">Applies to messages from you and agents.</p>
+        </div>
+        <div class="room-setting-field">
+          <label for="maxAgentChatTurnsInput">Max agent follow-up replies per user message</label>
+          <input id="maxAgentChatTurnsInput" name="maxAgentChatTurns" type="number" min="0" step="1" value="8" required>
+          <p class="room-setting-help">Set to 0 to disable agent follow-ups.</p>
+        </div>
+        <p id="roomDialogError" class="form-error" role="status" aria-live="polite"></p>
+        <div class="dialog-actions">
+          <button id="cancelRoomButton" class="quiet-button" type="button">Cancel</button>
+          <button id="saveRoomButton" class="primary-button" type="submit">Create</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="agentDialog" class="agent-dialog">
+      <form id="agentForm">
+        <p class="eyebrow">Agent settings</p>
+        <h2 id="agentDialogTitle">Add an agent</h2>
+        <label for="agentNameInput">Name</label>
+        <input id="agentNameInput" name="name" type="text" maxlength="60" required autocomplete="off">
+        <div class="room-setting-field">
+          <label for="agentRuntimeInput">Runtime</label>
+          <select id="agentRuntimeInput" name="runtime" required>
+            <option value="codex" selected>Codex</option>
+            <option value="pi">Pi</option>
+          </select>
+          <p id="agentRuntimeHelp" class="room-setting-help"></p>
+        </div>
+        <div class="room-setting-field">
+          <label for="agentModelInput">Model</label>
+          <input id="agentModelInput" name="model" type="text" maxlength="100" value="gpt-6-luna" required autocomplete="off">
+          <p id="agentModelHelp" class="room-setting-help"></p>
+        </div>
+        <div class="room-setting-field">
+          <label for="agentReasoningEffortInput">Reasoning effort</label>
+          <select id="agentReasoningEffortInput" name="reasoningEffort" required>
+            <option value="off" data-runtime="pi">Off</option>
+            <option value="minimal">Minimal</option>
+            <option value="low">Low</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High</option>
+            <option value="xhigh">Extra high</option>
+            <option value="max">Max</option>
+            <option value="ultra" data-runtime="codex">Ultra</option>
+          </select>
+          <p id="agentReasoningEffortHelp" class="room-setting-help"></p>
+        </div>
+        <div id="agentSandboxField" class="room-setting-field" data-runtime="codex">
+          <label for="agentSandboxInput">Sandbox</label>
+          <select id="agentSandboxInput" name="sandbox">
+            <option value="read-only" selected>Read-only</option>
+            <option value="workspace-write">Workspace write</option>
+            <option value="danger-full-access">Danger full access</option>
+          </select>
+          <p id="agentSandboxHelp" class="room-setting-help"></p>
+        </div>
+        <div id="agentApprovalField" class="room-setting-field" data-runtime="codex">
+          <label for="agentApprovalInput">Ask for approval</label>
+          <select id="agentApprovalInput" name="askForApproval">
+            <option value="never" selected>Never</option>
+            <option value="on-request">On request</option>
+          </select>
+          <p id="agentApprovalHelp" class="room-setting-help"></p>
+        </div>
+        <p id="agentDialogError" class="form-error" role="status" aria-live="polite"></p>
+        <div class="dialog-actions">
+          <button id="cancelAgentButton" class="quiet-button" type="button">Cancel</button>
+          <button id="saveAgentButton" class="primary-button" type="submit">Add agent</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
