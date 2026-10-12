@@ -80,6 +80,15 @@ class AgentWorkStopped(Exception):
     pass
 
 
+def agent_failure_message(error: Exception, timeout_seconds: int) -> str:
+    if isinstance(error, TimeoutError):
+        return (
+            f"The agent timed out after {timeout_seconds} seconds. "
+            "Try a shorter request or increase CHATROOM_AGENT_TIMEOUT_SECONDS."
+        )
+    return GENERIC_AGENT_ERROR
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str
@@ -105,13 +114,13 @@ class Settings:
 
         try:
             port = int(os.environ.get("CHATROOM_PORT", "8765"))
-            timeout = int(os.environ.get("CHATROOM_AGENT_TIMEOUT_SECONDS", "300"))
+            timeout = int(os.environ.get("CHATROOM_AGENT_TIMEOUT_SECONDS", "3600"))
         except ValueError as exc:
             raise ValueError("CHATROOM_PORT and CHATROOM_AGENT_TIMEOUT_SECONDS must be integers.") from exc
         if port < 1 or port > 65_535:
             raise ValueError("CHATROOM_PORT must be between 1 and 65535.")
-        if timeout < 10 or timeout > 900:
-            raise ValueError("CHATROOM_AGENT_TIMEOUT_SECONDS must be between 10 and 900.")
+        if timeout < 10 or timeout > 3600:
+            raise ValueError("CHATROOM_AGENT_TIMEOUT_SECONDS must be between 10 and 3600.")
 
         workspace_value = os.environ.get("CHATROOM_WORKSPACE", str(APP_DIR))
         workspace = Path(workspace_value).expanduser().resolve(strict=True)
@@ -2026,6 +2035,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                         )
 
                 try:
+                    failure_message = GENERIC_AGENT_ERROR
                     work_control.check_cancelled()
                     session_id, reply = run_agent_turn(
                         server=server,
@@ -2045,6 +2055,9 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     success = bool(reply.strip()) and session_id is not None
                 except Exception as exc:
                     if not work_control.is_cancelled():
+                        failure_message = agent_failure_message(
+                            exc, self.settings.agent_timeout_seconds
+                        )
                         LOGGER.error(
                             "agent_turn_failed runtime=%s type=%s",
                             task["runtime"],
@@ -2061,7 +2074,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 if stopped and not stored_reply:
                     stored_reply = "Stopped by you."
                 elif not success and not stored_reply:
-                    stored_reply = GENERIC_AGENT_ERROR
+                    stored_reply = failure_message
                 try:
                     with database(self.settings.db_path) as connection:
                         cursor = connection.execute(
@@ -2102,7 +2115,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                         {
                             "type": "error",
                             "assistantId": assistant_id,
-                            "message": GENERIC_AGENT_ERROR,
+                            "message": failure_message,
                         }
                     )
 
