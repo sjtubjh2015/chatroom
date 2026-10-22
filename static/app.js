@@ -18,6 +18,8 @@ const state = {
   snapshotLoaded: false,
   pendingScrollTop: null,
   liveEntries: new Map(),
+  activityTimer: null,
+  agentFilter: null,
   historyBefore: null,
   hasMore: false,
   roomDialogMode: "create",
@@ -48,6 +50,9 @@ const ui = {
   agentList: document.getElementById("agentList"),
   newAgentButton: document.getElementById("newAgentButton"),
   loadOlderButton: document.getElementById("loadOlderButton"),
+  agentFilterBar: document.getElementById("agentFilterBar"),
+  agentFilterText: document.getElementById("agentFilterText"),
+  clearAgentFilterButton: document.getElementById("clearAgentFilterButton"),
   messages: document.getElementById("messages"),
   streamError: document.getElementById("streamError"),
   composerNote: document.getElementById("composerNote"),
@@ -292,12 +297,14 @@ function renderAgents() {
     empty.className = "empty-members";
     empty.textContent = "No agents yet. Add one to start a conversation.";
     ui.agentList.append(empty);
+    updateAgentFilterBar();
     return;
   }
   for (const agent of state.agents) {
     const member = document.createElement("div");
     member.className = "agent-member";
     member.dataset.agentId = agent.id;
+    member.classList.toggle("is-filtered", state.agentFilter === agent.id);
     const status = createAvatar(agent.name, agent.id);
     status.classList.add("member-avatar");
     status.classList.toggle("has-session", Boolean(agent.hasSession));
@@ -323,9 +330,18 @@ function renderAgents() {
     deleteButton.setAttribute("aria-label", "Remove " + agent.name);
     deleteButton.title = "Remove agent";
     deleteButton.textContent = "×";
-    member.append(status, name, runtime, renameButton, deleteButton);
+    const filterButton = document.createElement("button");
+    filterButton.className = "member-filter";
+    filterButton.type = "button";
+    filterButton.dataset.action = "filter";
+    filterButton.setAttribute("aria-pressed", state.agentFilter === agent.id ? "true" : "false");
+    filterButton.title =
+      state.agentFilter === agent.id ? "Show all messages" : "Show only " + agent.name + "'s messages";
+    filterButton.append(status, name, runtime);
+    member.append(filterButton, renameButton, deleteButton);
     ui.agentList.append(member);
   }
+  updateAgentFilterBar();
 }
 
 function showWelcome() {
@@ -386,6 +402,8 @@ async function selectRoom(roomId, options) {
   state.activeCount = 0;
   state.queuedCount = 0;
   state.stopRequested = false;
+  state.agentFilter = null;
+  ui.agentFilterBar.hidden = true;
   state.pendingQuote = state.quoteDrafts.get(roomId) || null;
   ui.messageInput.value = state.drafts.get(roomId) || "";
   renderQuoteDraft();
@@ -497,6 +515,9 @@ function handleRoomEvent(roomId, data) {
     case "delta":
       applyDelta(roomId, data);
       break;
+    case "progress":
+      applyProgress(data);
+      break;
     case "activity":
       setActiveCount(data.activeCount, data.queuedCount);
       break;
@@ -591,6 +612,9 @@ function upsertMessage(message, fromStream, options) {
   const card = createMessageCard(message);
   insertMessageCardInOrder(card);
   trackLiveEntry(card, message);
+  if (state.agentFilter !== null) {
+    updateAgentFilterBar();
+  }
   if (!settings.skipScroll && followLatest) {
     scrollToLatest();
   }
@@ -612,6 +636,12 @@ function agentHue(agentId) {
 }
 
 function recolorMessageCards() {
+  // Agent names arrive after the first snapshot; re-render so @mentions get highlighted.
+  for (const bubble of ui.messages.querySelectorAll(".message-bubble.markdown")) {
+    const text = bubble.rawText;
+    bubble.rawText = null;
+    setBubbleContent(bubble, text, true);
+  }
   for (const card of ui.messages.querySelectorAll(".message-card[data-agent-id]")) {
     const hue = String(agentHue(card.dataset.agentId));
     card.style.setProperty("--agent-hue", hue);
@@ -629,6 +659,41 @@ function createAvatar(name, agentId) {
   avatar.style.setProperty("--agent-hue", String(agentHue(agentId)));
   avatar.textContent = (Array.from((name || "?").trim())[0] || "?").toUpperCase();
   return avatar;
+}
+
+// ---- per-agent message filter ----
+
+function cardMatchesFilter(card) {
+  return state.agentFilter === null || card.dataset.agentId === state.agentFilter;
+}
+
+function setAgentFilter(agentId) {
+  state.agentFilter = agentId;
+  for (const card of ui.messages.querySelectorAll(".message-card")) {
+    card.hidden = !cardMatchesFilter(card);
+  }
+  renderAgents();
+  scrollToLatest();
+}
+
+function updateAgentFilterBar() {
+  const agent = state.agents.find((item) => item.id === state.agentFilter);
+  if (state.agentFilter !== null && !agent) {
+    // The filtered agent was removed; fall back to showing everything.
+    state.agentFilter = null;
+    for (const card of ui.messages.querySelectorAll(".message-card[hidden]")) {
+      card.hidden = false;
+    }
+  }
+  ui.agentFilterBar.hidden = state.agentFilter === null;
+  if (state.agentFilter === null) {
+    return;
+  }
+  const shown = ui.messages.querySelectorAll(".message-card:not([hidden])").length;
+  ui.agentFilterText.textContent =
+    "Showing only @" + agent.name + "'s messages" +
+    (shown === 0 ? " — none in the loaded history" + (state.hasMore ? "; load earlier messages to search further" : "") : "") +
+    ".";
 }
 
 function createMessageCard(message) {
@@ -656,6 +721,7 @@ function createMessageCard(message) {
   bubble.className = "message-bubble";
   card.append(bubble);
   updateMessageCard(card, message);
+  card.hidden = !cardMatchesFilter(card);
   return card;
 }
 
@@ -669,6 +735,9 @@ function placeholderText(status) {
 function updateMessageCard(card, message) {
   const status = message.status || "complete";
   card.dataset.status = status;
+  if (status !== "pending") {
+    card.querySelector(".message-activity")?.remove();
+  }
   card.classList.toggle("has-quote", Boolean(message.quote));
   const existingQuote = card.querySelector(":scope > .quoted-message");
   if (message.quote && !existingQuote) {
@@ -678,9 +747,7 @@ function updateMessageCard(card, message) {
   }
   const bubble = card.querySelector(".message-bubble");
   const content = message.content || placeholderText(status);
-  if (bubble.textContent !== content) {
-    bubble.textContent = content;
-  }
+  setBubbleContent(bubble, content, message.role !== "user" && Boolean(message.content));
   card.classList.toggle("message-failed", status === "error");
   card.classList.toggle("message-stopped", status === "stopped");
   const actions = card.querySelector(".message-actions");
@@ -748,6 +815,132 @@ function insertMessageCardInOrder(card) {
   }
 }
 
+// ---- markdown rendering ----
+// marked (vendor/marked.umd.js) parses Markdown and DOMPurify (vendor/purify.min.js)
+// sanitizes the HTML before it is attached, so agent output cannot run script.
+
+const MARKDOWN_MAX_CHARS = 200_000;
+const SAFE_LINK = /^(https?:\/\/|mailto:)/i;
+const PURIFY_OPTIONS = {
+  USE_PROFILE: { html: true },
+  // No remote media (tracking pixels) and no forms or styles in replies.
+  FORBID_TAGS: ["img", "picture", "video", "audio", "source", "iframe", "style", "form", "button", "textarea", "select"],
+  FORBID_ATTR: ["style", "class", "id"],
+};
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+}
+
+// Raw HTML in agent output is shown as text, so prose that mentions tags like <div> is kept.
+const markdownParser =
+  typeof window.marked !== "undefined"
+    ? new window.marked.Marked({
+        gfm: true,
+        breaks: true,
+        renderer: {
+          html: (token) => escapeHtml(token.text),
+          // Images are not loaded (no tracking pixels); show them as links instead.
+          image: (token) =>
+            '<a href="' + escapeHtml(token.href || "") + '">' + escapeHtml(token.text || token.href || "image") + "</a>",
+        },
+      })
+    : null;
+
+function renderMarkdown(source) {
+  if (!markdownParser || typeof window.DOMPurify === "undefined") {
+    return null;
+  }
+  const html = markdownParser.parse(source, { async: false });
+  // Parse the already-sanitized HTML in an inert <template> (scripts never run there).
+  const template = document.createElement("template");
+  template.innerHTML = window.DOMPurify.sanitize(html, PURIFY_OPTIONS);
+  const fragment = template.content;
+  for (const link of fragment.querySelectorAll("a")) {
+    const href = link.getAttribute("href") || "";
+    if (SAFE_LINK.test(href)) {
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    } else {
+      // Local paths and other schemes are shown but not clickable.
+      const span = document.createElement("span");
+      span.className = "md-path";
+      span.title = href;
+      span.append(...link.childNodes);
+      link.replaceWith(span);
+    }
+  }
+  for (const box of fragment.querySelectorAll("input")) {
+    box.disabled = true;
+  }
+  highlightMentions(fragment);
+  return fragment;
+}
+
+function highlightMentions(root) {
+  // Highlight @mentions of agents in the current room, outside code and links.
+  const names = state.agents.map((agent) => agent.name).filter(Boolean);
+  if (!names.length) {
+    return;
+  }
+  const escaped = names
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const pattern = new RegExp("(?<![\\w@])@(" + escaped.join("|") + ")(?![\\w@.-])", "giu");
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const targets = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.nodeValue.includes("@") && !node.parentElement?.closest("code, pre, a, .md-path")) {
+      targets.push(node);
+    }
+  }
+  for (const node of targets) {
+    const text = node.nodeValue;
+    const parts = document.createDocumentFragment();
+    let last = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (match.index > last) {
+        parts.append(text.slice(last, match.index));
+      }
+      const mention = document.createElement("span");
+      mention.className = "md-mention";
+      mention.textContent = match[0];
+      parts.append(mention);
+      last = match.index + match[0].length;
+    }
+    if (last > 0) {
+      if (last < text.length) {
+        parts.append(text.slice(last));
+      }
+      node.replaceWith(parts);
+    }
+  }
+}
+
+// Agent replies render as Markdown; user messages and placeholders stay plain text.
+function setBubbleContent(bubble, text, asMarkdown) {
+  if (bubble.rawText === text && bubble.isMarkdown === asMarkdown) {
+    return;
+  }
+  bubble.rawText = text;
+  bubble.isMarkdown = asMarkdown;
+  bubble.classList.toggle("markdown", asMarkdown);
+  if (!asMarkdown || text.length > MARKDOWN_MAX_CHARS) {
+    bubble.classList.remove("markdown");
+    bubble.textContent = text;
+    return;
+  }
+  const fragment = renderMarkdown(text);
+  if (fragment === null) {
+    // Libraries failed to load; fall back to plain text.
+    bubble.classList.remove("markdown");
+    bubble.textContent = text;
+    return;
+  }
+  bubble.replaceChildren(fragment);
+}
+
 // ---- live reply streaming ----
 
 function clearLiveEntries() {
@@ -776,13 +969,96 @@ function trackLiveEntry(card, message) {
     return;
   }
   // JS string length is UTF-16, matching the server's delta offsets.
-  state.liveEntries.set(messageId, {
+  const previous = state.liveEntries.get(messageId);
+  const entry = {
     card,
     bubble: card.querySelector(".message-bubble"),
     length: (message.content || "").length,
+    text: message.content || "",
     pendingChunks: [],
     frameId: null,
-  });
+    activity: (message.activity || (previous && previous.activity)) || null,
+    lastEventAt: previous ? previous.lastEventAt : Date.now(),
+  };
+  if (message.activity && Number.isFinite(message.activity.at)) {
+    entry.lastEventAt = Math.max(entry.lastEventAt, message.activity.at);
+  }
+  state.liveEntries.set(messageId, entry);
+  renderActivity(entry);
+  ensureActivityTicker();
+}
+
+// ---- live activity status ----
+
+const IDLE_WARNING_MS = 2 * 60 * 1000;
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) {
+    return hours + "h " + minutes + "m";
+  }
+  if (minutes) {
+    return minutes + "m " + seconds + "s";
+  }
+  return seconds + "s";
+}
+
+function applyProgress(data) {
+  const entry = state.liveEntries.get(Number(data.id));
+  if (!entry) {
+    return;
+  }
+  entry.activity = data;
+  entry.lastEventAt = Date.now();
+  renderActivity(entry);
+}
+
+function renderActivity(entry) {
+  if (!entry.card.isConnected || entry.card.dataset.status !== "pending") {
+    return;
+  }
+  let line = entry.card.querySelector(".message-activity");
+  if (!line) {
+    line = document.createElement("p");
+    line.className = "message-activity";
+    line.setAttribute("aria-live", "off");
+    entry.bubble.after(line);
+  }
+  const activity = entry.activity || { kind: "waiting", label: "Starting" };
+  const now = Date.now();
+  const idleMs = now - entry.lastEventAt;
+  const parts = [activity.label];
+  if (Number.isFinite(activity.startedAt)) {
+    parts.push("running " + formatDuration(now - activity.startedAt));
+  }
+  if (idleMs >= 10 * 1000) {
+    parts.push("no activity for " + formatDuration(idleMs));
+  }
+  line.textContent = parts.join(" · ");
+  line.dataset.kind = activity.kind || "waiting";
+  line.classList.toggle("is-idle", idleMs >= IDLE_WARNING_MS);
+}
+
+function ensureActivityTicker() {
+  if (state.activityTimer !== null) {
+    return;
+  }
+  state.activityTimer = window.setInterval(() => {
+    let active = 0;
+    for (const entry of state.liveEntries.values()) {
+      if (entry.card.isConnected && entry.card.dataset.status === "pending") {
+        active += 1;
+        renderActivity(entry);
+      }
+    }
+    if (active === 0) {
+      window.clearInterval(state.activityTimer);
+      state.activityTimer = null;
+    }
+  }, 1000);
 }
 
 function applyDelta(roomId, data) {
@@ -800,6 +1076,8 @@ function applyDelta(roomId, data) {
     return;
   }
   entry.length += text.length;
+  entry.text += text;
+  entry.lastEventAt = Date.now();
   entry.pendingChunks.push(text);
   if (entry.frameId === null) {
     entry.frameId = requestAnimationFrame(() => {
@@ -816,10 +1094,8 @@ function flushLiveEntry(entry) {
     return;
   }
   const followLatest = isMessagesNearBottom();
-  if (entry.card.dataset.status === "pending" && entry.bubble.textContent === placeholderText("pending")) {
-    entry.bubble.textContent = "";
-  }
-  entry.bubble.append(document.createTextNode(text));
+  // Re-render the whole reply so Markdown that spans chunks (lists, code fences) stays correct.
+  setBubbleContent(entry.bubble, entry.text, true);
   if (followLatest) {
     scrollToLatest();
   }
@@ -852,7 +1128,7 @@ function selectMessageQuote(card) {
   state.pendingQuote = {
     id: messageId,
     authorName: label.textContent || "Earlier message",
-    content: bubble.textContent || "",
+    content: bubble.rawText ?? bubble.textContent ?? "",
   };
   state.quoteDrafts.set(state.activeRoomId, state.pendingQuote);
   renderQuoteDraft();
@@ -895,6 +1171,7 @@ async function loadOlderMessages() {
   state.historyBefore = result.nextBefore;
   state.hasMore = result.hasMore;
   ui.loadOlderButton.hidden = !state.hasMore;
+  updateAgentFilterBar();
   ui.messages.scrollTop = ui.messages.scrollHeight - previousHeight;
 }
 
@@ -1363,7 +1640,9 @@ async function handleAgentListClick(event) {
   if (!agent) {
     return;
   }
-  if (actionButton.dataset.action === "rename") {
+  if (actionButton.dataset.action === "filter") {
+    setAgentFilter(state.agentFilter === agent.id ? null : agent.id);
+  } else if (actionButton.dataset.action === "rename") {
     openAgentDialog("rename", agent);
   } else if (actionButton.dataset.action === "delete") {
     await deleteAgent(agent);
@@ -1583,6 +1862,7 @@ ui.agentList.addEventListener("click", (event) => {
 ui.agentForm.addEventListener("submit", saveAgent);
 ui.agentRuntimeInput.addEventListener("change", updateAgentRuntimeFields);
 ui.cancelAgentButton.addEventListener("click", () => ui.agentDialog.close());
+ui.clearAgentFilterButton.addEventListener("click", () => setAgentFilter(null));
 ui.loadOlderButton.addEventListener("click", () => {
   loadOlderMessages().catch((error) => {
     ui.streamError.textContent = error.message;

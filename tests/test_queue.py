@@ -449,6 +449,23 @@ class RoomNameTestCase(ServerTestCase):
         self.assertEqual(response.status, 200)
         self.assertIn(b"/static/app.js", body)
 
+    def test_vendor_libraries_are_served(self):
+        for path, marker in (
+            ("/static/vendor/marked.umd.js", b"marked v18.1.1"),
+            ("/static/vendor/purify.min.js", b"DOMPurify 3.4.17"),
+            ("/static/vendor/README.md", None),
+        ):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            if marker is None:
+                self.assertEqual(response.status, 404)
+            else:
+                self.assertEqual(response.status, 200, path)
+                self.assertIn(marker, body[:400])
+
     def test_existing_duplicates_are_renamed_on_startup(self):
         with sqlite3.connect(self.settings.db_path) as connection:
             connection.execute("DROP INDEX chatrooms_name_unique")
@@ -756,6 +773,85 @@ class TemplateTestCase(ServerTestCase):
         configs = [argv[i + 1] for i, a in enumerate(argv) if a == "--config"]
         dev = [c for c in configs if c.startswith("developer_instructions=")]
         self.assertIn("orchestrator of this chatroom", developer_instructions(dev[0]))
+
+
+class ActivityTestCase(ServerTestCase):
+    def set_pi_script(self, script):
+        path = Path(self.tmp.name) / "pi_script.json"
+        path.write_text(json.dumps(script), encoding="utf-8")
+        os.environ["FAKE_PI_SCRIPT"] = str(path)
+        self.addCleanup(os.environ.pop, "FAKE_PI_SCRIPT", None)
+
+    def progress_labels(self, reader):
+        return [(e["kind"], e["label"]) for e in reader.of_type("progress")]
+
+    def test_codex_tool_activity_is_streamed(self):
+        self.set_script(
+            {
+                "alice": {
+                    "events": [
+                        {"type": "turn.started"},
+                        {"type": "item.started", "item": {"id": "r1", "type": "reasoning"}},
+                        {"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "ls -la"}},
+                        {"type": "item.completed", "item": {"id": "c1", "type": "command_execution"}},
+                    ],
+                    "event_sleep": 0.05,
+                    "reply": "done",
+                }
+            }
+        )
+        room = self.create_room()
+        self.create_agent(room, "alice")
+        reader = self.reader(room)
+        self.post(room, "@alice go")
+        self.wait_idle(room)
+        wait_for(lambda: ("writing", "Writing") in self.progress_labels(reader))
+        labels = self.progress_labels(reader)
+        self.assertIn(("thinking", "Thinking"), labels)
+        self.assertIn(("tool", "Running: ls -la"), labels)
+        event = reader.of_type("progress")[0]
+        self.assertTrue({"id", "kind", "label", "at", "startedAt"} <= set(event))
+
+    def test_pi_retry_and_error_reach_ui_and_failure_text(self):
+        self.set_pi_script(
+            {
+                "events": [
+                    {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "cat big.json"}},
+                    {"type": "tool_execution_end", "toolName": "bash"},
+                    {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "terminated"},
+                ],
+                "fail": "terminated",
+            }
+        )
+        room = self.create_room()
+        self.create_agent(room, "pia", runtime="pi")
+        reader = self.reader(room)
+        self.post(room, "@pia go")
+        self.wait_idle(room)
+        labels = self.progress_labels(reader)
+        self.assertIn(("tool", "Running bash: cat big.json"), labels)
+        self.assertIn(("retry", "Retrying (1/3) after: terminated"), labels)
+        self.assertIn(("error", "Model error: terminated"), labels)
+        row = self.assistant_messages(room)[0]
+        self.assertEqual(row["status"], "error")
+        self.assertIn("Last error: Model error: terminated", row["content"])
+        notices = [e["message"] for e in reader.of_type("notice")]
+        self.assertTrue(any("Last error: Model error: terminated" in n for n in notices))
+
+    def test_snapshot_carries_current_activity(self):
+        self.set_script(
+            {"alice": {"events": [{"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "sleep 5"}}],
+                       "reply": "x" * 40, "pieces": 4, "sleep": 2.0}}
+        )
+        room = self.create_room()
+        self.create_agent(room, "alice")
+        self.post(room, "@alice go")
+        wait_for(lambda: self.assistant_messages(room))
+        wait_for(lambda: self.httpd.live_reply_text(self.assistant_messages(room)[0]["id"]))
+        reader = self.reader(room)
+        pending = [m for m in reader.of_type("snapshot")[0]["messages"] if m["status"] == "pending"]
+        self.assertEqual(len(pending), 1)
+        self.assertIn(pending[0]["activity"]["kind"], {"tool", "writing"})
 
 
 class MigrationTestCase(unittest.TestCase):

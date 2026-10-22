@@ -34,6 +34,9 @@ def main() -> int:
         sys.stdout.flush()
 
     emit({"type": "thread.started", "thread_id": str(uuid.uuid4())})
+    for extra in script.get("events", []):
+        emit(extra)
+        time.sleep(float(script.get("event_sleep", 0.0)))
     emit({"type": "item.started", "item": {"id": "m1", "type": "agent_message"}})
     reply = script.get("reply", f"reply from {name}")
     if "replies" in script:

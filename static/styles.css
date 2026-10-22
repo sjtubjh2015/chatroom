@@ -1231,3 +1231,255 @@ button:disabled {
 .room-agent-body > .room-setting-field:first-child {
   margin-top: 12px;
 }
+
+.message-activity {
+  margin: 5px 0 0 30px;
+  color: #8a93a1;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.message-activity::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  vertical-align: 1px;
+  background: hsl(var(--agent-hue, 215) 60% 55%);
+  border-radius: 50%;
+  animation: activity-pulse 1.4s ease-in-out infinite;
+}
+
+.message-activity[data-kind="retry"],
+.message-activity[data-kind="error"] {
+  color: #b54708;
+}
+
+.message-activity[data-kind="retry"]::before,
+.message-activity[data-kind="error"]::before {
+  background: #f79009;
+}
+
+.message-activity.is-idle {
+  color: #b42318;
+}
+
+.message-activity.is-idle::before {
+  background: #f04438;
+  animation: none;
+}
+
+@keyframes activity-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-activity::before {
+    animation: none;
+  }
+}
+
+/* ---- markdown in agent replies (marked + DOMPurify output) ---- */
+
+.message-bubble.markdown {
+  white-space: normal;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown blockquote,
+.markdown pre,
+.markdown table {
+  margin: 0 0 9px;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  margin: 14px 0 6px;
+  color: #1f2733;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+
+.markdown h1 {
+  font-size: 16px;
+}
+
+.markdown h2 {
+  font-size: 15px;
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 22px;
+}
+
+.markdown li + li {
+  margin-top: 2px;
+}
+
+.markdown li > ul,
+.markdown li > ol,
+.markdown li > p {
+  margin: 3px 0 0;
+}
+
+.markdown li > input[type="checkbox"] {
+  margin: 0 4px 0 0;
+  vertical-align: -1px;
+}
+
+.markdown blockquote {
+  padding: 2px 0 2px 12px;
+  color: #5d6675;
+  border-left: 3px solid #d7dde5;
+}
+
+.markdown code {
+  padding: 1px 5px;
+  color: #344054;
+  background: #f2f4f7;
+  border: 1px solid #e6e9ee;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  overflow-wrap: anywhere;
+}
+
+.markdown pre {
+  max-height: 420px;
+  overflow: auto;
+  padding: 10px 12px;
+  color: #e6edf3;
+  background: #1f2430;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.markdown pre code {
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  font-size: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.markdown th,
+.markdown td {
+  padding: 5px 9px;
+  border: 1px solid #e3e7ec;
+  vertical-align: top;
+}
+
+.markdown th {
+  background: #f6f7f9;
+  font-weight: 600;
+}
+
+.markdown hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid #e6e9ee;
+}
+
+.markdown a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.markdown .md-path {
+  color: #475467;
+  border-bottom: 1px dotted #98a2b3;
+  overflow-wrap: anywhere;
+}
+
+.markdown .md-mention {
+  color: hsl(215 60% 38%);
+  font-weight: 600;
+}
+
+/* ---- per-agent message filter ---- */
+
+.member-filter {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  text-align: left;
+}
+
+.member-filter:focus-visible {
+  outline: 2px solid #7ea5e8;
+  outline-offset: 2px;
+}
+
+.agent-member:has(.member-filter:hover) {
+  border-color: #cdd5df;
+}
+
+.agent-member.is-filtered {
+  background: #eaf0fd;
+  border-color: #9db7ec;
+}
+
+.agent-member.is-filtered .member-name {
+  color: #1d3f8f;
+}
+
+.agent-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: min(760px, calc(100% - 52px));
+  margin: 10px auto 0;
+  padding: 7px 8px 7px 12px;
+  color: #344054;
+  background: #f5f8ff;
+  border: 1px solid #d6e0f5;
+  border-radius: 9px;
+  font-size: 12px;
+}
+
+.agent-filter-bar[hidden] {
+  display: none;
+}
+
+.message-card[hidden] {
+  display: none;
+}

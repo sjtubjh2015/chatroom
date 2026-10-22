@@ -31,6 +31,11 @@ from urllib.parse import parse_qs, urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
+# Third-party browser libraries served as-is (see static/vendor/README.md).
+VENDOR_FILES = {
+    "/static/vendor/marked.umd.js": "marked.umd.js",
+    "/static/vendor/purify.min.js": "purify.min.js",
+}
 COOKIE_NAME = "chatroom_session"
 SESSION_TTL_SECONDS = 12 * 60 * 60
 MAX_REQUEST_BYTES = 128 * 1024
@@ -138,6 +143,42 @@ class LiveReply:
     def __init__(self) -> None:
         self.parts: list[str] = []
         self.length = 0
+        self.started_at = time.time()
+        self.activity_kind = "waiting"
+        self.activity_label = "Starting"
+        self.activity_at = self.started_at
+        self.last_error = ""
+
+    def activity_payload(self, message_id: int) -> dict[str, Any]:
+        return {
+            "id": message_id,
+            "kind": self.activity_kind,
+            "label": self.activity_label,
+            "at": int(self.activity_at * 1000),
+            "startedAt": int(self.started_at * 1000),
+        }
+
+
+ACTIVITY_LABEL_CHARS = 120
+
+
+def activity_label(text: str) -> str:
+    text = " ".join(clean_text(text).split())
+    if len(text) > ACTIVITY_LABEL_CHARS:
+        text = text[: ACTIVITY_LABEL_CHARS - 1] + "…"
+    return text
+
+
+def tool_arg_summary(args: Any) -> str:
+    # Show the most telling argument (command, path, query, url) of a tool call.
+    if isinstance(args, dict):
+        for key in ("command", "cmd", "path", "file_path", "query", "url", "pattern"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+            if isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+                return " ".join(value)
+    return ""
 
 
 class EventSubscriber:
@@ -149,13 +190,13 @@ class EventSubscriber:
         self.closed = False
 
 
-def utf16_length(text: str) -> int:
-    return len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
 def clean_text(text: str) -> str:
     # Drop lone surrogates that JSON escapes can produce.
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def acquire_unless_cancelled(lock: Any, control: "AgentWorkControl") -> bool:
@@ -1085,11 +1126,16 @@ class ChatroomServer(ThreadingHTTPServer):
 
     def _message_payload_locked(self, row: sqlite3.Row) -> dict[str, Any]:
         content = None
+        activity = None
         if row["status"] == "pending":
             live = self.live_replies.get(row["id"])
             if live is not None:
                 content = "".join(live.parts)
-        return message_payload(row, content)
+                activity = live.activity_payload(row["id"])
+        payload = message_payload(row, content)
+        if activity is not None:
+            payload["activity"] = activity
+        return payload
 
     def message_payloads(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         with self.events_guard:
@@ -1191,6 +1237,28 @@ class ChatroomServer(ThreadingHTTPServer):
                 room_id,
                 {"type": "delta", "id": message_id, "offset": offset, "text": text},
             )
+
+    def set_live_activity(self, room_id: str, message_id: int, kind: str, label: str) -> None:
+        label = activity_label(label)
+        with self.events_guard:
+            live = self.live_replies.get(message_id)
+            if live is None:
+                return
+            live.activity_at = time.time()
+            if kind == "error":
+                live.last_error = label
+            if live.activity_kind == kind and live.activity_label == label:
+                return
+            live.activity_kind = kind
+            live.activity_label = label
+            self._publish_locked(
+                room_id, {"type": "progress", **live.activity_payload(message_id)}
+            )
+
+    def live_last_error(self, message_id: int) -> str:
+        with self.events_guard:
+            live = self.live_replies.get(message_id)
+            return live.last_error if live is not None else ""
 
     def live_reply_text(self, message_id: int) -> str:
         with self.events_guard:
@@ -1417,6 +1485,7 @@ class ChatroomServer(ThreadingHTTPServer):
             if not text:
                 return
             self.append_live_reply(item.room_id, item.message_id, text)
+            self.set_live_activity(item.room_id, item.message_id, "writing", "Writing")
             now = time.monotonic()
             if now - last_checkpoint_at < 0.25:
                 return
@@ -1429,6 +1498,9 @@ class ChatroomServer(ThreadingHTTPServer):
                     )
             except sqlite3.Error as exc:
                 LOGGER.error("agent_stream_checkpoint_failed type=%s", type(exc).__name__)
+
+        def forward_activity(kind: str, label: str) -> None:
+            self.set_live_activity(item.room_id, item.message_id, kind, label)
 
         try:
             session_id, reply = run_agent_turn(
@@ -1446,12 +1518,16 @@ class ChatroomServer(ThreadingHTTPServer):
                 prompt=item.prompt,
                 work_control=control,
                 on_delta=forward_delta,
+                on_activity=forward_activity,
             )
             reply = clean_text(reply)
             success = bool(reply.strip()) and session_id is not None
         except Exception as exc:
             if not control.is_cancelled():
                 failure_message = agent_failure_message(exc, self.settings.agent_timeout_seconds)
+                last_error = self.live_last_error(item.message_id)
+                if last_error and not isinstance(exc, TimeoutError):
+                    failure_message = f"The agent could not complete this reply. Last error: {last_error}"
                 LOGGER.error(
                     "agent_turn_failed runtime=%s type=%s", agent["runtime"], type(exc).__name__
                 )
@@ -1802,6 +1878,12 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             return
         if path == "/static/styles.css":
             self.send_bytes(200, (STATIC_DIR / "styles.css").read_bytes(), "text/css; charset=utf-8")
+            return
+        vendor_file = VENDOR_FILES.get(path)
+        if vendor_file is not None:
+            self.send_bytes(
+                200, (STATIC_DIR / "vendor" / vendor_file).read_bytes(), "text/javascript; charset=utf-8"
+            )
             return
         if path == "/api/session":
             session = self.get_session()
@@ -2998,6 +3080,90 @@ def toml_basic_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def report_pi_activity(event: dict[str, Any], on_activity: Any) -> None:
+    event_type = event.get("type")
+    if event_type in ("agent_start", "turn_start"):
+        on_activity("waiting", "Waiting for the model")
+    elif event_type == "message_update":
+        update = event.get("assistantMessageEvent")
+        kind = update.get("type") if isinstance(update, dict) else None
+        if kind in ("thinking_start", "thinking_delta"):
+            on_activity("thinking", "Thinking")
+        elif kind == "toolcall_start":
+            on_activity("tool", f"Preparing {update.get('toolName') or 'a tool'}")
+        elif kind == "error":
+            on_activity("error", f"Model error: {update.get('error') or update.get('reason') or 'unknown'}")
+    elif event_type == "message_end":
+        message = event.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant" and message.get("stopReason") == "error":
+            on_activity("error", f"Model error: {message.get('errorMessage') or 'unknown'}")
+    elif event_type == "tool_execution_start":
+        detail = tool_arg_summary(event.get("args"))
+        name = event.get("toolName") or "tool"
+        on_activity("tool", f"Running {name}" + (f": {detail}" if detail else ""))
+    elif event_type == "tool_execution_end":
+        on_activity("waiting", "Waiting for the model")
+    elif event_type == "auto_retry_start":
+        on_activity(
+            "retry",
+            f"Retrying ({event.get('attempt')}/{event.get('maxAttempts')}) after: "
+            f"{event.get('errorMessage') or 'model error'}",
+        )
+    elif event_type == "auto_retry_end" and event.get("success") is False:
+        on_activity("error", f"Retries failed: {event.get('finalError') or 'model error'}")
+    elif event_type == "compaction_start":
+        on_activity("compacting", "Compacting context")
+    elif event_type == "summarization_retry_scheduled":
+        on_activity("retry", f"Retrying compaction after: {event.get('errorMessage') or 'model error'}")
+
+
+SHELL_WRAPPER = re.compile(r"""^\S*/(?:ba|z)?sh -l?c (['"])(.*)\1$""", re.DOTALL)
+
+
+def strip_shell_wrapper(command: Any) -> str:
+    # Codex reports commands as `/bin/zsh -lc '<cmd>'`; show just <cmd>.
+    if not isinstance(command, str):
+        return ""
+    match = SHELL_WRAPPER.match(command.strip())
+    return match.group(2) if match else command
+
+
+CODEX_ITEM_ACTIVITY = {
+    "reasoning": ("thinking", "Thinking"),
+    "web_search": ("tool", "Searching the web"),
+    "file_change": ("tool", "Editing files"),
+    "todo_list": ("thinking", "Planning"),
+}
+
+
+def report_codex_activity(event: dict[str, Any], on_activity: Any) -> None:
+    event_type = event.get("type")
+    if event_type == "turn.started":
+        on_activity("waiting", "Waiting for the model")
+        return
+    if event_type in ("error", "turn.failed"):
+        error = event.get("error")
+        message = error.get("message") if isinstance(error, dict) else event.get("message")
+        on_activity("error", f"Model error: {message or 'unknown'}")
+        return
+    item = event.get("item")
+    if not isinstance(item, dict):
+        return
+    item_type = item.get("type")
+    if event_type == "item.started":
+        if item_type == "command_execution":
+            on_activity("tool", f"Running: {strip_shell_wrapper(item.get('command')) or 'command'}")
+        elif item_type == "mcp_tool_call":
+            on_activity("tool", f"Calling {item.get('server') or 'MCP'}.{item.get('tool') or 'tool'}")
+        elif item_type in CODEX_ITEM_ACTIVITY:
+            on_activity(*CODEX_ITEM_ACTIVITY[item_type])
+    elif event_type == "item.completed":
+        if item_type in ("command_execution", "mcp_tool_call", "web_search", "file_change"):
+            on_activity("waiting", "Waiting for the model")
+        elif item_type == "error":
+            on_activity("error", f"Error: {item.get('message') or 'unknown'}")
+
+
 def codex_environment() -> dict[str, str]:
     environment = os.environ.copy()
     for name in list(environment):
@@ -3036,8 +3202,10 @@ def run_agent_turn(
     prompt: str,
     work_control: AgentWorkControl,
     on_delta: Any,
+    on_activity: Any = None,
 ) -> tuple[str | None, str]:
     work_control.check_cancelled()
+    on_activity = on_activity or (lambda kind, label: None)
     # The identity header lists the current room members, which can change
     # between turns, so it is sent with every turn's prompt for both runtimes.
     # Fixed per-agent instructions go through each runtime's own mechanism.
@@ -3055,6 +3223,7 @@ def run_agent_turn(
             prompt=turn_prompt,
             work_control=work_control,
             on_delta=on_delta,
+            on_activity=on_activity,
         )
     if runtime == "pi":
         return run_pi_turn(
@@ -3067,6 +3236,7 @@ def run_agent_turn(
             prompt=turn_prompt,
             work_control=work_control,
             on_delta=on_delta,
+            on_activity=on_activity,
         )
     raise ValueError("Unsupported agent runtime.")
 
@@ -3081,6 +3251,7 @@ def run_pi_turn(
     prompt: str,
     work_control: AgentWorkControl,
     on_delta: Any,
+    on_activity: Any,
 ) -> tuple[str | None, str]:
     work_control.check_cancelled()
     settings = server.settings
@@ -3174,6 +3345,7 @@ def run_pi_turn(
         if event_type == "session":
             store_session_id(event.get("id"))
             return
+        report_pi_activity(event, on_activity)
         if event_type == "message_start":
             message = event.get("message")
             current_message_is_assistant = (
@@ -3297,6 +3469,7 @@ def run_codex_turn(
     prompt: str,
     work_control: AgentWorkControl,
     on_delta: Any,
+    on_activity: Any,
 ) -> tuple[str | None, str]:
     work_control.check_cancelled()
     settings = server.settings
@@ -3384,6 +3557,7 @@ def run_codex_turn(
         if event.get("type") == "thread.started":
             store_thread_id(event.get("thread_id"))
             return
+        report_codex_activity(event, on_activity)
         item = event.get("item")
         if not isinstance(item, dict):
             item = {}

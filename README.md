@@ -57,7 +57,7 @@ Tips:
 - Queues live only in memory; on restart, running replies are marked as failed and queued messages are dropped without a trace in the chat.
 - Messages and session IDs are stored in local SQLite. Removing an agent deletes its Codex or Pi session files but keeps its existing messages in the room.
 - Codex agents use a read-only sandbox and never wait for approval by default; this can be changed per agent to `workspace-write` or `danger-full-access`. Pi agents use Pi's configured tools and extensions and can read and write files and run commands with the permissions of the account running Chatroom.
-- The app itself installs no third-party Python or JavaScript dependencies.
+- No third-party Python packages and no build step. Agent replies are rendered as Markdown in the browser with two vendored libraries in `static/vendor/` — [marked](https://github.com/markedjs/marked) (MIT) and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 OR Apache-2.0); see `static/vendor/README.md` for versions.
 
 ## Running
 
