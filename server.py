@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import itertools
 import json
 import logging
 import os
@@ -18,9 +19,8 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,12 +39,14 @@ MAX_REPLY_CHARS = 1_000_000
 MAX_CODEX_EVENT_BYTES = 8 * 1024 * 1024
 MAX_STREAM_DELTA_CHARS = 8_192
 MAX_AGENT_NAME_CHARS = 60
+MAX_AGENT_INSTRUCTIONS_CHARS = 8_000
 MAX_ROOM_NAME_CHARS = 80
 HISTORY_PAGE_SIZE = 30
 DEFAULT_ROOM_AGENT_FANOUT = 4
 MAX_ROOM_AGENT_FANOUT = 16
 DEFAULT_ROOM_AGENT_CHAT_TURNS = 8
-DEFAULT_AGENT_MODEL = "gpt-6-luna"
+# Empty means "use the CLI's own configured default model".
+DEFAULT_AGENT_MODEL = ""
 DEFAULT_AGENT_REASONING_EFFORT = "medium"
 DEFAULT_AGENT_RUNTIME = "codex"
 MAX_AGENT_MODEL_CHARS = 100
@@ -61,7 +63,16 @@ DEFAULT_AGENT_ASK_FOR_APPROVAL = "never"
 MAX_CONCURRENT_AGENT_TURNS = 16
 MAX_AGENT_SOURCE_MESSAGE_CHARS = 20_000
 MAX_AGENT_ROSTER_CHARS = 6_000
+MAX_AGENT_QUEUE_ITEMS = 20
+MAX_EVENT_BACKLOG = 2_000
+EVENT_KEEPALIVE_SECONDS = 15
+ROOM_LOCK_WAIT_SECONDS = 10
+RELAY_ROOM_LOCK_WAIT_SECONDS = 30
+AGENT_STOP_WAIT_SECONDS = 15
 GENERIC_AGENT_ERROR = "The agent could not complete this reply. Check its local CLI setup and try again."
+STOPPED_REPLY_TEXT = "Stopped by you."
+ROOM_NAME_TAKEN = "A chatroom with this name already exists."
+RESTARTED_QUEUE_TEXT = "The server restarted before this agent could reply."
 LOGGER = logging.getLogger("chatroom")
 SENSITIVE_ENV_NAME = re.compile(
     r"(?:PASSWORD|PASSWD|TOKEN|SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)",
@@ -78,6 +89,217 @@ class RequestError(Exception):
 
 class AgentWorkStopped(Exception):
     pass
+
+
+@dataclass
+class ReplyBudget:
+    # Shared by every queue item that descends from one user message.
+    limit: int
+    remaining: int
+    epoch: int
+    limit_notified: bool = False
+
+
+ITEM_KEYS = itertools.count(1)
+
+
+@dataclass
+class QueueItem:
+    # Queued items stay in memory only; the chat message row is created
+    # when the agent starts running, so queued work is never displayed.
+    room_id: str
+    agent_id: str
+    agent_name: str
+    prompt: str
+    budget: ReplyBudget
+    quote_message_id: int | None = None
+    key: int = field(default_factory=lambda: next(ITEM_KEYS))
+    message_id: int | None = None
+    control: "AgentWorkControl" = field(default_factory=lambda: AgentWorkControl())
+
+
+@dataclass
+class ReplyResult:
+    success: bool
+    status: str
+    reply: str
+
+
+class AgentWorker:
+    def __init__(self, room_id: str, agent_id: str) -> None:
+        self.room_id = room_id
+        self.agent_id = agent_id
+        self.queue: deque[QueueItem] = deque()
+        self.current: QueueItem | None = None
+        self.running = False
+
+
+class LiveReply:
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.length = 0
+
+
+class EventSubscriber:
+    def __init__(self, room_id: str) -> None:
+        self.room_id = room_id
+        self.condition = threading.Condition()
+        self.events: deque[dict[str, Any]] = deque()
+        self.overflow = False
+        self.closed = False
+
+
+def utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def clean_text(text: str) -> str:
+    # Drop lone surrogates that JSON escapes can produce.
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def acquire_unless_cancelled(lock: Any, control: "AgentWorkControl") -> bool:
+    while not control.is_cancelled():
+        if lock.acquire(timeout=0.25):
+            return True
+    return False
+
+
+ORCHESTRATOR_INSTRUCTIONS = """You are the orchestrator of this chatroom. You plan and coordinate; the worker agents in this chatroom do the work.
+
+How delegation works here:
+- The only way to delegate is to mention a worker in your reply, e.g. @worker-1. Chatroom delivers your reply to every mentioned agent after your reply ends.
+- Only mention agents from the "Other agents you can @mention" list in your prompt. Never invent agent names.
+- Do not use built-in subagent tools (spawn_agent, wait_agent or similar), skills, or any global instructions about orchestrator/worker workflows. In this chatroom, workers are the other chatroom agents.
+- Do not research or do the subtasks yourself, and do not search the web or read files to prepare them. Keep each turn short so workers can start quickly.
+
+When the user gives you a task:
+1. Split it into independent subtasks and assign one to each worker you need. Mention every assigned worker in the same reply so they work in parallel, then end your reply immediately.
+2. Workers cannot see the chat history or each other's messages. Each assignment must be self-contained: the goal, the inputs, constraints, and the exact output you expect.
+3. Worker reports arrive one at a time. If some assigned workers have not reported yet, acknowledge briefly and do not mention anyone.
+4. When every assigned worker has reported, either assign follow-up work in the same way or give the user the final integrated answer. The final answer must not mention any agent.
+
+Mention agents as @name with no space after @."""
+
+WORKER_INSTRUCTIONS = """You are a worker in this chatroom. You receive assignments from @orchestrator.
+
+- Complete only the assignment you were given; do not take on other workers' tasks.
+- Do the work yourself. Do not use built-in subagent tools (spawn_agent, wait_agent or similar) or skills about orchestrator/worker workflows.
+- You cannot see the chat history, so rely on the assignment text. If something essential is missing, state your assumption and continue.
+- When done, reply with your result and mention @orchestrator exactly once so it receives your report. Keep the report focused on what the orchestrator asked for.
+- Never mention other workers.
+
+Mention agents as @name with no space after @."""
+
+PIPELINE_RULES = """Chatroom rules:
+- Other agents cannot see the chat history. Every handoff must be self-contained: what changed, where, how to verify it, and what you need from the next agent.
+- Hand off by mentioning exactly one agent from the "Other agents you can @mention" list in your prompt. Never invent agent names, and mention nobody when no handoff is needed.
+- Do not use built-in subagent tools (spawn_agent, wait_agent or similar) or skills about multi-agent workflows; the other roles are the chatroom agents.
+- Work only inside the current workspace directory.
+- Mention agents as @name with no space after @."""
+
+CODER_INSTRUCTIONS = """You are the coder in a coder -> tester -> reviewer pipeline.
+
+- Implement the requested change in the workspace with focused, minimal edits that follow the existing code style. Build or compile if the project has a build step.
+- Do not write the final verification yourself; that is the tester's job.
+- When the change is ready, hand off to @tester with: the goal, the files you changed and why, how to build and run the relevant tests, and any edge cases worth checking.
+- When @tester or @reviewer sends findings, fix them, then hand off to @tester again with what you changed in this round.
+- If the request is unclear or impossible, explain why to the user without mentioning anyone.
+
+""" + PIPELINE_RULES
+
+TESTER_INSTRUCTIONS = """You are the tester in a coder -> tester -> reviewer pipeline.
+
+- Verify the change described in the handoff: run the existing build and tests, and add or update tests for the new behavior and its edge cases.
+- Only change test files and test fixtures. Never modify production code to make tests pass.
+- If anything fails, hand off to @coder with the exact failing command, the relevant output, and your diagnosis.
+- If everything passes, hand off to @reviewer with: the goal, the files the coder changed, the tests you added, and the commands and results that prove it works.
+
+""" + PIPELINE_RULES
+
+REVIEWER_INSTRUCTIONS = """You are the reviewer in a coder -> tester -> reviewer pipeline.
+
+- Review the change described in the handoff by reading the actual files and diff in the workspace. Do not modify any files.
+- Check correctness, edge cases, error handling, security, readability, and whether the tests really cover the change.
+- Number your findings and mark each as blocking or non-blocking.
+- If there are blocking findings, hand off to @coder with them.
+- If there are none, give the user a final summary of the change, the verification, and any non-blocking suggestions, and mention nobody.
+
+""" + PIPELINE_RULES
+
+ROOM_TEMPLATES: dict[str, dict[str, Any]] = {
+    "orchestrator-2-workers": {
+        "label": "Orchestrator + 2 workers",
+        "description": (
+            "An orchestrator splits your task, assigns it to two workers in parallel, "
+            "and merges their reports. Mention @orchestrator to start."
+        ),
+        "maxAgentFanout": 4,
+        "maxAgentChatTurns": 20,
+        "agents": [
+            {"name": "orchestrator", "reasoningEffort": "high", "instructions": ORCHESTRATOR_INSTRUCTIONS},
+            {"name": "worker-1", "instructions": WORKER_INSTRUCTIONS},
+            {"name": "worker-2", "instructions": WORKER_INSTRUCTIONS},
+        ],
+    },
+    "coder-tester-reviewer": {
+        "label": "Coder + tester + reviewer",
+        "description": (
+            "A coding pipeline: the coder implements, the tester verifies and adds tests, "
+            "and the reviewer reviews; failures and blocking findings go back to the coder. "
+            "Mention @coder to start. The coder and tester can write files in the workspace."
+        ),
+        "maxAgentFanout": 2,
+        "maxAgentChatTurns": 30,
+        "agents": [
+            {"name": "coder", "sandbox": "workspace-write", "instructions": CODER_INSTRUCTIONS},
+            {"name": "tester", "sandbox": "workspace-write", "instructions": TESTER_INSTRUCTIONS},
+            {"name": "reviewer", "reasoningEffort": "high", "instructions": REVIEWER_INSTRUCTIONS},
+        ],
+    },
+}
+
+
+MAX_ROOM_CREATE_AGENTS = 16
+AGENT_SETTING_FIELDS = frozenset(
+    {"name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval", "instructions"}
+)
+
+
+def default_agent_settings(overrides: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "runtime": DEFAULT_AGENT_RUNTIME,
+        "model": DEFAULT_AGENT_MODEL,
+        "reasoningEffort": DEFAULT_AGENT_REASONING_EFFORT,
+        "sandbox": DEFAULT_AGENT_SANDBOX,
+        "askForApproval": DEFAULT_AGENT_ASK_FOR_APPROVAL,
+        "instructions": "",
+        **overrides,
+    }
+
+
+def room_template_payload(template_id: str, template: dict[str, Any]) -> dict[str, Any]:
+    # Templates only supply defaults; the client sends back the edited values.
+    return {
+        "id": template_id,
+        "label": template["label"],
+        "description": template["description"],
+        "maxAgentFanout": template["maxAgentFanout"],
+        "maxAgentChatTurns": template["maxAgentChatTurns"],
+        "agents": [default_agent_settings(agent) for agent in template["agents"]],
+    }
+
+
+MESSAGE_SELECT = """SELECT message.id, message.agent_id, message.quote_message_id,
+          message.role, message.author_name, message.content,
+          message.status, message.created_at,
+          quoted.role AS quote_role,
+          quoted.author_name AS quote_author_name,
+          quoted.content AS quote_content
+   FROM messages AS message
+   LEFT JOIN messages AS quoted
+     ON quoted.id = message.quote_message_id
+    AND quoted.room_id = message.room_id"""
 
 
 def agent_failure_message(error: Exception, timeout_seconds: int) -> str:
@@ -222,11 +444,11 @@ def migrate_unbounded_room_chat_turns(connection: sqlite3.Connection) -> None:
         connection.execute("PRAGMA foreign_keys = ON")
 
 
-def migrate_stopped_message_status(connection: sqlite3.Connection) -> None:
+def migrate_message_status_constraint(connection: sqlite3.Connection) -> None:
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
     ).fetchone()
-    if row is None or not row[0] or "'stopped'" in row[0].casefold():
+    if row is None or not row[0] or "'queued'" in row[0].casefold():
         return
 
     columns = {
@@ -251,23 +473,23 @@ def migrate_stopped_message_status(connection: sqlite3.Connection) -> None:
     try:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
-            """CREATE TABLE messages_with_stopped_status (
+            """CREATE TABLE messages_with_queued_status (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 room_id TEXT NOT NULL REFERENCES chatrooms(id) ON DELETE CASCADE,
                 agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
-                quote_message_id INTEGER REFERENCES messages_with_stopped_status(id)
+                quote_message_id INTEGER REFERENCES messages_with_queued_status(id)
                     ON DELETE SET NULL,
                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                 author_name TEXT NOT NULL,
                 content TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (
-                    status IN ('complete', 'pending', 'error', 'stopped')
+                    status IN ('complete', 'queued', 'pending', 'error', 'stopped')
                 ),
                 created_at INTEGER NOT NULL
             )"""
         )
         connection.execute(
-            """INSERT INTO messages_with_stopped_status
+            """INSERT INTO messages_with_queued_status
                (id, room_id, agent_id, quote_message_id, role, author_name,
                 content, status, created_at)
                SELECT id, room_id, agent_id, quote_message_id, role, author_name,
@@ -276,7 +498,7 @@ def migrate_stopped_message_status(connection: sqlite3.Connection) -> None:
         )
         connection.execute("DROP TABLE messages")
         connection.execute(
-            "ALTER TABLE messages_with_stopped_status RENAME TO messages"
+            "ALTER TABLE messages_with_queued_status RENAME TO messages"
         )
         connection.commit()
     except Exception:
@@ -284,6 +506,100 @@ def migrate_stopped_message_status(connection: sqlite3.Connection) -> None:
         raise
     finally:
         connection.execute("PRAGMA foreign_keys = ON")
+
+
+AGENT_COLUMNS = (
+    "id", "room_id", "name", "runtime", "model", "reasoning_effort", "sandbox",
+    "ask_for_approval", "codex_thread_id", "pi_session_id", "instructions",
+    "created_at", "updated_at",
+)
+
+
+def migrate_agent_table_constraints(connection: sqlite3.Connection) -> None:
+    # Older tables lacked Pi's "off" thinking level and required a non-empty model.
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agents'"
+    ).fetchone()
+    if row is None or not row[0]:
+        return
+    normalized = re.sub(r"\s+", " ", row[0]).casefold()
+    if "'off'" in normalized and "length(model) between 1" not in normalized:
+        return
+    columns = ", ".join(AGENT_COLUMNS)
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """CREATE TABLE agents_rebuilt (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES chatrooms(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                runtime TEXT NOT NULL DEFAULT 'codex'
+                    CHECK (runtime IN ('codex', 'pi')),
+                model TEXT NOT NULL DEFAULT ''
+                    CHECK (length(model) <= 100),
+                reasoning_effort TEXT NOT NULL DEFAULT 'medium'
+                    CHECK (reasoning_effort IN (
+                        'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'
+                    )),
+                sandbox TEXT NOT NULL DEFAULT 'read-only'
+                    CHECK (sandbox IN ('read-only', 'workspace-write', 'danger-full-access')),
+                ask_for_approval TEXT NOT NULL DEFAULT 'never'
+                    CHECK (ask_for_approval IN ('on-request', 'never')),
+                codex_thread_id TEXT UNIQUE,
+                pi_session_id TEXT,
+                instructions TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )"""
+        )
+        connection.execute(
+            f"INSERT INTO agents_rebuilt ({columns}) "
+            f"SELECT {columns} FROM agents ORDER BY rowid"
+        )
+        connection.execute("DROP TABLE agents")
+        connection.execute("ALTER TABLE agents_rebuilt RENAME TO agents")
+        violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise sqlite3.IntegrityError("Agent migration broke foreign keys.")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+def room_name_key(name: str) -> str:
+    return name.casefold()
+
+
+def dedupe_room_names(connection: sqlite3.Connection) -> None:
+    # Older databases allowed duplicate room names; suffix later ones so
+    # the unique index can be created without losing any room.
+    rows = connection.execute(
+        "SELECT id, name FROM chatrooms ORDER BY created_at, id"
+    ).fetchall()
+    taken = {room_name_key(row["name"]) for row in rows}
+    seen: set[str] = set()
+    for row in rows:
+        key = room_name_key(row["name"])
+        if key not in seen:
+            seen.add(key)
+            continue
+        counter = 2
+        while True:
+            suffix = f" ({counter})"
+            candidate = row["name"][: MAX_ROOM_NAME_CHARS - len(suffix)] + suffix
+            if room_name_key(candidate) not in taken:
+                break
+            counter += 1
+        taken.add(room_name_key(candidate))
+        seen.add(room_name_key(candidate))
+        connection.execute(
+            "UPDATE chatrooms SET name = ? WHERE id = ?", (candidate, row["id"])
+        )
 
 
 def initialize_database(settings: Settings) -> None:
@@ -354,11 +670,11 @@ def initialize_database(settings: Settings) -> None:
                     name TEXT NOT NULL,
                     runtime TEXT NOT NULL DEFAULT 'codex'
                         CHECK (runtime IN ('codex', 'pi')),
-                    model TEXT NOT NULL DEFAULT 'gpt-6-luna'
-                        CHECK (length(model) BETWEEN 1 AND 100),
+                    model TEXT NOT NULL DEFAULT ''
+                        CHECK (length(model) <= 100),
                     reasoning_effort TEXT NOT NULL DEFAULT 'medium'
                         CHECK (reasoning_effort IN (
-                            'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'
+                            'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'
                         )),
                     sandbox TEXT NOT NULL DEFAULT 'read-only'
                         CHECK (sandbox IN ('read-only', 'workspace-write', 'danger-full-access')),
@@ -366,6 +682,7 @@ def initialize_database(settings: Settings) -> None:
                         CHECK (ask_for_approval IN ('on-request', 'never')),
                     codex_thread_id TEXT UNIQUE,
                     pi_session_id TEXT,
+                    instructions TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 )"""
@@ -382,13 +699,13 @@ def initialize_database(settings: Settings) -> None:
         if "model" not in agent_columns:
             connection.execute(
                 "ALTER TABLE agents ADD COLUMN model TEXT NOT NULL "
-                "DEFAULT 'gpt-6-luna' CHECK (length(model) BETWEEN 1 AND 100)"
+                "DEFAULT '' CHECK (length(model) <= 100)"
             )
         if "reasoning_effort" not in agent_columns:
             connection.execute(
                 "ALTER TABLE agents ADD COLUMN reasoning_effort TEXT NOT NULL "
                 "DEFAULT 'medium' CHECK (reasoning_effort IN "
-                "('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'))"
+                "('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'))"
             )
         if "sandbox" not in agent_columns:
             connection.execute(
@@ -408,6 +725,11 @@ def initialize_database(settings: Settings) -> None:
             )
         if "pi_session_id" not in agent_columns:
             connection.execute("ALTER TABLE agents ADD COLUMN pi_session_id TEXT")
+        if "instructions" not in agent_columns:
+            connection.execute(
+                "ALTER TABLE agents ADD COLUMN instructions TEXT NOT NULL DEFAULT ''"
+            )
+        migrate_agent_table_constraints(connection)
 
         if legacy_messages and "room_id" not in message_columns:
             connection.execute("DROP INDEX IF EXISTS messages_agent_id_id")
@@ -423,7 +745,7 @@ def initialize_database(settings: Settings) -> None:
                 author_name TEXT NOT NULL,
                 content TEXT NOT NULL,
                 status TEXT NOT NULL CHECK (
-                    status IN ('complete', 'pending', 'error', 'stopped')
+                    status IN ('complete', 'queued', 'pending', 'error', 'stopped')
                 ),
                 created_at INTEGER NOT NULL
             )"""
@@ -459,10 +781,15 @@ def initialize_database(settings: Settings) -> None:
                 "INTEGER REFERENCES messages(id) ON DELETE SET NULL"
             )
 
-        migrate_stopped_message_status(connection)
+        migrate_message_status_constraint(connection)
 
         connection.execute(
             "CREATE INDEX IF NOT EXISTS agents_room_name ON agents(room_id, name COLLATE NOCASE)"
+        )
+        dedupe_room_names(connection)
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS chatrooms_name_unique "
+            "ON chatrooms(name COLLATE NOCASE)"
         )
         connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS agents_pi_session_id_unique "
@@ -483,6 +810,10 @@ def initialize_database(settings: Settings) -> None:
         connection.execute(
             "UPDATE messages SET content = ?, status = 'error' WHERE status = 'pending'",
             (GENERIC_AGENT_ERROR,),
+        )
+        connection.execute(
+            "UPDATE messages SET content = ?, status = 'error' WHERE status = 'queued'",
+            (RESTARTED_QUEUE_TEXT,),
         )
     os.chmod(settings.db_path, 0o600)
 
@@ -636,6 +967,28 @@ def agent_prompt_header(
     )
 
 
+def message_payload(row: sqlite3.Row, content: str | None = None) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "agentId": row["agent_id"],
+        "role": row["role"],
+        "authorName": row["author_name"],
+        "content": row["content"] if content is None else content,
+        "quote": (
+            {
+                "id": row["quote_message_id"],
+                "role": row["quote_role"],
+                "authorName": row["quote_author_name"],
+                "content": row["quote_content"],
+            }
+            if row["quote_message_id"] is not None and row["quote_role"] is not None
+            else None
+        ),
+        "status": row["status"],
+        "createdAt": iso_timestamp(row["created_at"]),
+    }
+
+
 class ChatroomServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -646,13 +999,18 @@ class ChatroomServer(ThreadingHTTPServer):
         self.agent_locks_guard = threading.Lock()
         self.room_locks: dict[str, threading.Lock] = {}
         self.room_locks_guard = threading.Lock()
-        self.turn_slots_guard = threading.Lock()
         self.turn_slots = threading.BoundedSemaphore(MAX_CONCURRENT_AGENT_TURNS)
         self.request_slots = threading.BoundedSemaphore(32)
         self.processes: set[subprocess.Popen[bytes]] = set()
         self.processes_guard = threading.Lock()
-        self.active_work: dict[tuple[str, str], AgentWorkControl] = {}
-        self.active_work_guard = threading.Lock()
+        # Lock order: events_guard may take work_guard, never the reverse.
+        self.work_guard = threading.Lock()
+        self.workers: dict[str, AgentWorker] = {}
+        self.items: dict[int, QueueItem] = {}
+        self.room_epochs: dict[str, int] = {}
+        self.events_guard = threading.Lock()
+        self.subscribers: dict[str, set[EventSubscriber]] = {}
+        self.live_replies: dict[int, LiveReply] = {}
         super().__init__(address, ChatroomHandler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
@@ -687,38 +1045,528 @@ class ChatroomServer(ThreadingHTTPServer):
                 self.room_locks[room_id] = lock
             return lock
 
-    def register_work(self, room_id: str, work_id: str) -> AgentWorkControl:
-        key = (room_id, work_id)
-        control = AgentWorkControl()
-        with self.active_work_guard:
-            if key in self.active_work:
-                raise RequestError(409, "Agent work is already running.")
-            self.active_work[key] = control
-        return control
+    def acquire_room_lock(self, room_id: str) -> threading.Lock:
+        lock = self.room_lock(room_id)
+        if not lock.acquire(timeout=ROOM_LOCK_WAIT_SECONDS):
+            raise RequestError(409, "This chatroom is busy. Try again shortly.")
+        return lock
 
-    def stop_work(self, room_id: str, work_id: str) -> bool:
-        with self.active_work_guard:
-            control = self.active_work.get((room_id, work_id))
-            if control is None:
+    # ---- room event bus ----
+
+    def _publish_locked(self, room_id: str, event: dict[str, Any]) -> None:
+        for subscriber in self.subscribers.get(room_id, ()):
+            with subscriber.condition:
+                if subscriber.overflow or subscriber.closed:
+                    continue
+                if len(subscriber.events) >= MAX_EVENT_BACKLOG:
+                    subscriber.overflow = True
+                    subscriber.events.clear()
+                else:
+                    subscriber.events.append(event)
+                subscriber.condition.notify()
+
+    def publish(self, room_id: str, event: dict[str, Any]) -> None:
+        with self.events_guard:
+            self._publish_locked(room_id, event)
+
+    def publish_notice(self, room_id: str, message: str) -> None:
+        self.publish(room_id, {"type": "notice", "message": message})
+
+    def publish_activity(self, room_id: str) -> None:
+        with self.events_guard:
+            self._publish_locked(
+                room_id,
+                {
+                    "type": "activity",
+                    "activeCount": self.active_count(room_id),
+                    "queuedCount": self.queued_in_room(room_id),
+                },
+            )
+
+    def _message_payload_locked(self, row: sqlite3.Row) -> dict[str, Any]:
+        content = None
+        if row["status"] == "pending":
+            live = self.live_replies.get(row["id"])
+            if live is not None:
+                content = "".join(live.parts)
+        return message_payload(row, content)
+
+    def message_payloads(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        with self.events_guard:
+            return [self._message_payload_locked(row) for row in rows]
+
+    def publish_messages(self, room_id: str, message_ids: list[int]) -> None:
+        if not message_ids:
+            return
+        placeholders = ",".join("?" for _ in message_ids)
+        try:
+            with database(self.settings.db_path) as connection:
+                rows = connection.execute(
+                    MESSAGE_SELECT
+                    + f" WHERE message.room_id = ? AND message.id IN ({placeholders})"
+                    " ORDER BY message.id",
+                    (room_id, *message_ids),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            LOGGER.error("message_publish_failed type=%s", type(exc).__name__)
+            return
+        with self.events_guard:
+            for row in rows:
+                self._publish_locked(
+                    room_id,
+                    {"type": "message", "message": self._message_payload_locked(row)},
+                )
+
+    def subscribe(self, room_id: str) -> tuple[EventSubscriber, dict[str, Any]]:
+        subscriber = EventSubscriber(room_id)
+        # The snapshot and registration are atomic with live reply updates,
+        # so later delta offsets always continue the snapshot content.
+        with self.events_guard:
+            with database(self.settings.db_path) as connection:
+                room = connection.execute(
+                    "SELECT id FROM chatrooms WHERE id = ?", (room_id,)
+                ).fetchone()
+                if room is None:
+                    raise RequestError(404, "Chatroom not found.")
+                rows = connection.execute(
+                    MESSAGE_SELECT
+                    + " WHERE message.room_id = ? ORDER BY message.id DESC LIMIT ?",
+                    (room_id, HISTORY_PAGE_SIZE),
+                ).fetchall()
+            messages = [self._message_payload_locked(row) for row in reversed(rows)]
+            self.subscribers.setdefault(room_id, set()).add(subscriber)
+            snapshot = {
+                "type": "snapshot",
+                "messages": messages,
+                "hasMore": len(rows) == HISTORY_PAGE_SIZE,
+                "nextBefore": messages[0]["id"] if messages else None,
+                "activeCount": self.active_count(room_id),
+                "queuedCount": self.queued_in_room(room_id),
+            }
+        return subscriber, snapshot
+
+    def unsubscribe(self, subscriber: EventSubscriber) -> None:
+        with self.events_guard:
+            subscribers = self.subscribers.get(subscriber.room_id)
+            if subscribers is not None:
+                subscribers.discard(subscriber)
+                if not subscribers:
+                    del self.subscribers[subscriber.room_id]
+
+    def close_room_subscribers(self, room_id: str, event: dict[str, Any]) -> None:
+        with self.events_guard:
+            subscribers = self.subscribers.pop(room_id, set())
+        for subscriber in subscribers:
+            with subscriber.condition:
+                subscriber.events.append(event)
+                subscriber.closed = True
+                subscriber.condition.notify()
+
+    @staticmethod
+    def next_events(
+        subscriber: EventSubscriber, timeout: float
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        with subscriber.condition:
+            if not subscriber.events and not subscriber.overflow and not subscriber.closed:
+                subscriber.condition.wait(timeout)
+            events = list(subscriber.events)
+            subscriber.events.clear()
+            return events, subscriber.overflow, subscriber.closed
+
+    # ---- live reply buffers ----
+
+    def start_live_reply(self, message_id: int) -> None:
+        with self.events_guard:
+            self.live_replies[message_id] = LiveReply()
+
+    def append_live_reply(self, room_id: str, message_id: int, text: str) -> None:
+        with self.events_guard:
+            live = self.live_replies.get(message_id)
+            if live is None:
+                return
+            offset = live.length
+            live.parts.append(text)
+            live.length += utf16_length(text)
+            self._publish_locked(
+                room_id,
+                {"type": "delta", "id": message_id, "offset": offset, "text": text},
+            )
+
+    def live_reply_text(self, message_id: int) -> str:
+        with self.events_guard:
+            live = self.live_replies.get(message_id)
+            return "".join(live.parts) if live is not None else ""
+
+    def end_live_reply(self, message_id: int) -> None:
+        with self.events_guard:
+            self.live_replies.pop(message_id, None)
+
+    # ---- per-agent FIFO queues ----
+
+    def room_epoch(self, room_id: str) -> int:
+        with self.work_guard:
+            return self.room_epochs.get(room_id, 0)
+
+    def active_count(self, room_id: str) -> int:
+        with self.work_guard:
+            return sum(1 for item in self.items.values() if item.room_id == room_id)
+
+    def queued_in_room(self, room_id: str) -> int:
+        with self.work_guard:
+            return sum(
+                1
+                for item in self.items.values()
+                if item.room_id == room_id and item.message_id is None
+            )
+
+    def queued_count(self, agent_id: str) -> int:
+        with self.work_guard:
+            worker = self.workers.get(agent_id)
+            return len(worker.queue) if worker is not None else 0
+
+    def enqueue_item(self, item: QueueItem) -> bool:
+        start = False
+        with self.work_guard:
+            if self.room_epochs.get(item.room_id, 0) != item.budget.epoch:
                 return False
-            control.cancel()
-            return True
+            worker = self.workers.get(item.agent_id)
+            if worker is None:
+                worker = AgentWorker(item.room_id, item.agent_id)
+                self.workers[item.agent_id] = worker
+            worker.queue.append(item)
+            self.items[item.key] = item
+            if not worker.running:
+                worker.running = True
+                start = True
+        if start:
+            threading.Thread(
+                target=self.worker_loop,
+                args=(worker,),
+                name=f"agent-worker-{item.agent_id[:8]}",
+                daemon=True,
+            ).start()
+        return True
 
-    def unregister_work(
-        self, room_id: str, work_id: str, control: AgentWorkControl
-    ) -> None:
-        with self.active_work_guard:
-            key = (room_id, work_id)
-            if self.active_work.get(key) is control:
-                del self.active_work[key]
+    def enqueue_all(self, items: list[QueueItem]) -> int:
+        return sum(1 for item in items if self.enqueue_item(item))
 
-    def active_work_ids(self, room_id: str) -> list[str]:
-        with self.active_work_guard:
-            return [
-                work_id
-                for active_room_id, work_id in self.active_work
-                if active_room_id == room_id
-            ]
+    def cancel_items(self, predicate: Any) -> int:
+        removed: list[QueueItem] = []
+        running: list[QueueItem] = []
+        with self.work_guard:
+            for worker in self.workers.values():
+                kept: deque[QueueItem] = deque()
+                for item in worker.queue:
+                    (removed if predicate(item) else kept).append(item)
+                worker.queue = kept
+                if worker.current is not None and predicate(worker.current):
+                    running.append(worker.current)
+            for item in removed:
+                self.items.pop(item.key, None)
+        # Removed items never created a chat message, so dropping them is enough.
+        for item in running + removed:
+            item.control.cancel()
+        for room_id in {item.room_id for item in removed}:
+            self.publish_activity(room_id)
+        return len(removed) + len(running)
+
+    def stop_room(self, room_id: str) -> int:
+        with self.work_guard:
+            self.room_epochs[room_id] = self.room_epochs.get(room_id, 0) + 1
+        return self.cancel_items(lambda item: item.room_id == room_id)
+
+    def cancel_agent(self, agent_id: str) -> int:
+        return self.cancel_items(lambda item: item.agent_id == agent_id)
+
+    def forget_idle_workers(self, agent_ids: list[str]) -> None:
+        with self.work_guard:
+            for agent_id in agent_ids:
+                worker = self.workers.get(agent_id)
+                if worker is not None and not worker.running and not worker.queue:
+                    del self.workers[agent_id]
+
+    def fail_started(self, item: QueueItem) -> None:
+        if item.message_id is None:
+            return
+        self.end_live_reply(item.message_id)
+        try:
+            with database(self.settings.db_path) as connection:
+                cursor = connection.execute(
+                    "UPDATE messages SET status = 'error', content = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (GENERIC_AGENT_ERROR, item.message_id),
+                )
+                changed = cursor.rowcount == 1
+        except sqlite3.Error as exc:
+            LOGGER.error("pending_message_update_failed type=%s", type(exc).__name__)
+            return
+        if changed:
+            self.publish_messages(item.room_id, [item.message_id])
+
+    def worker_loop(self, worker: AgentWorker) -> None:
+        while True:
+            with self.work_guard:
+                if not worker.queue:
+                    worker.running = False
+                    worker.current = None
+                    return
+                item = worker.queue.popleft()
+                worker.current = item
+            try:
+                self.process_item(item)
+            except Exception as exc:
+                LOGGER.error("agent_queue_item_failed type=%s", type(exc).__name__)
+                self.fail_started(item)
+            finally:
+                with self.work_guard:
+                    worker.current = None
+                    self.items.pop(item.key, None)
+                self.publish_activity(item.room_id)
+
+    def process_item(self, item: QueueItem) -> None:
+        control = item.control
+        has_slot = acquire_unless_cancelled(self.turn_slots, control)
+        agent_lock = self.agent_lock(item.agent_id)
+        has_lock = has_slot and acquire_unless_cancelled(agent_lock, control)
+        agent: sqlite3.Row | None = None
+        result: ReplyResult | None = None
+        try:
+            if not has_lock:
+                return
+            prepared = self.begin_item(item)
+            if prepared is None:
+                return
+            agent, roster = prepared
+            result = self.run_item_reply(item, agent, roster)
+        finally:
+            if has_lock:
+                agent_lock.release()
+            if has_slot:
+                self.turn_slots.release()
+        # Relays run after the agent lock is released so agent deletion
+        # (which holds the room lock while waiting on agent locks) cannot deadlock.
+        if agent is not None and result is not None and result.success and not control.is_cancelled():
+            self.enqueue_relays(item, agent, result.reply)
+
+    def begin_item(
+        self, item: QueueItem
+    ) -> tuple[sqlite3.Row, list[sqlite3.Row]] | None:
+        # Create the visible chat message only now, when the agent starts.
+        if item.control.is_cancelled():
+            return None
+        try:
+            with database(self.settings.db_path) as connection:
+                agent = connection.execute(
+                    "SELECT id, name, runtime, model, reasoning_effort, "
+                    "sandbox, ask_for_approval, codex_thread_id, pi_session_id, instructions "
+                    "FROM agents WHERE id = ? AND room_id = ?",
+                    (item.agent_id, item.room_id),
+                ).fetchone()
+                if agent is None:
+                    return None
+                quote_id = item.quote_message_id
+                if quote_id is not None and connection.execute(
+                    "SELECT 1 FROM messages WHERE id = ? AND room_id = ?",
+                    (quote_id, item.room_id),
+                ).fetchone() is None:
+                    quote_id = None
+                now = int(time.time())
+                cursor = connection.execute(
+                    """INSERT INTO messages
+                       (room_id, agent_id, quote_message_id, role, author_name,
+                        content, status, created_at)
+                       VALUES (?, ?, ?, 'assistant', ?, '', 'pending', ?)""",
+                    (item.room_id, agent["id"], quote_id, agent["name"], now),
+                )
+                item.message_id = cursor.lastrowid
+                roster = connection.execute(
+                    "SELECT id, name FROM agents WHERE room_id = ? "
+                    "ORDER BY name COLLATE NOCASE",
+                    (item.room_id,),
+                ).fetchall()
+                connection.execute(
+                    "UPDATE agents SET updated_at = ? WHERE id = ?", (now, agent["id"])
+                )
+                connection.execute(
+                    "UPDATE chatrooms SET updated_at = ? WHERE id = ?",
+                    (now, item.room_id),
+                )
+        except sqlite3.Error as exc:
+            LOGGER.error("agent_turn_start_failed type=%s", type(exc).__name__)
+            item.message_id = None
+            self.publish_notice(item.room_id, f"@{item.agent_name}: {GENERIC_AGENT_ERROR}")
+            return None
+        self.start_live_reply(item.message_id)
+        self.publish_messages(item.room_id, [item.message_id])
+        self.publish_activity(item.room_id)
+        return agent, roster
+
+    def run_item_reply(
+        self, item: QueueItem, agent: sqlite3.Row, roster: list[sqlite3.Row]
+    ) -> ReplyResult:
+        control = item.control
+        header = agent_prompt_header(agent["id"], agent["name"], roster)
+        reply = ""
+        success = False
+        failure_message = GENERIC_AGENT_ERROR
+        last_checkpoint_at = 0.0
+
+        def forward_delta(text: str) -> None:
+            nonlocal last_checkpoint_at
+            text = clean_text(text)
+            if not text:
+                return
+            self.append_live_reply(item.room_id, item.message_id, text)
+            now = time.monotonic()
+            if now - last_checkpoint_at < 0.25:
+                return
+            last_checkpoint_at = now
+            try:
+                with database(self.settings.db_path) as connection:
+                    connection.execute(
+                        "UPDATE messages SET content = ? WHERE id = ? AND status = 'pending'",
+                        (self.live_reply_text(item.message_id)[:MAX_REPLY_CHARS], item.message_id),
+                    )
+            except sqlite3.Error as exc:
+                LOGGER.error("agent_stream_checkpoint_failed type=%s", type(exc).__name__)
+
+        try:
+            session_id, reply = run_agent_turn(
+                server=self,
+                agent_id=agent["id"],
+                runtime=agent["runtime"],
+                identity_header=header,
+                instructions=agent["instructions"],
+                existing_codex_thread_id=agent["codex_thread_id"],
+                existing_pi_session_id=agent["pi_session_id"],
+                model=agent["model"],
+                reasoning_effort=agent["reasoning_effort"],
+                sandbox=agent["sandbox"],
+                ask_for_approval=agent["ask_for_approval"],
+                prompt=item.prompt,
+                work_control=control,
+                on_delta=forward_delta,
+            )
+            reply = clean_text(reply)
+            success = bool(reply.strip()) and session_id is not None
+        except Exception as exc:
+            if not control.is_cancelled():
+                failure_message = agent_failure_message(exc, self.settings.agent_timeout_seconds)
+                LOGGER.error(
+                    "agent_turn_failed runtime=%s type=%s", agent["runtime"], type(exc).__name__
+                )
+
+        stopped = control.is_cancelled()
+        if stopped:
+            success = False
+            if not reply:
+                reply = self.live_reply_text(item.message_id)
+        status = "stopped" if stopped else "complete" if success else "error"
+        stored_reply = reply[:MAX_REPLY_CHARS]
+        if stopped and not stored_reply:
+            stored_reply = STOPPED_REPLY_TEXT
+        elif not success and not stored_reply:
+            stored_reply = failure_message
+        try:
+            with database(self.settings.db_path) as connection:
+                cursor = connection.execute(
+                    "UPDATE messages SET content = ?, status = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (stored_reply, status, item.message_id),
+                )
+                if cursor.rowcount != 1:
+                    raise sqlite3.DatabaseError("Pending reply was not found.")
+                now = int(time.time())
+                connection.execute(
+                    "UPDATE agents SET updated_at = ? WHERE id = ?", (now, agent["id"])
+                )
+                connection.execute(
+                    "UPDATE chatrooms SET updated_at = ? WHERE id = ?", (now, item.room_id)
+                )
+        except sqlite3.Error as exc:
+            LOGGER.error("agent_reply_save_failed type=%s", type(exc).__name__)
+            success = False
+            status = "error"
+            failure_message = GENERIC_AGENT_ERROR
+        self.end_live_reply(item.message_id)
+        self.publish_messages(item.room_id, [item.message_id])
+        if status == "error":
+            self.publish_notice(item.room_id, f"@{agent['name']}: {failure_message}")
+        return ReplyResult(success=success, status=status, reply=stored_reply)
+
+    def enqueue_relays(self, item: QueueItem, agent: sqlite3.Row, reply: str) -> None:
+        room_id = item.room_id
+        lock = self.room_lock(room_id)
+        if not lock.acquire(timeout=RELAY_ROOM_LOCK_WAIT_SECONDS):
+            self.publish_notice(room_id, "The chatroom was busy; agent mentions were skipped.")
+            return
+        notices: list[str] = []
+        new_items: list[QueueItem] = []
+        try:
+            try:
+                with database(self.settings.db_path) as connection:
+                    room = connection.execute(
+                        "SELECT max_agent_fanout FROM chatrooms WHERE id = ?", (room_id,)
+                    ).fetchone()
+                    if room is None:
+                        return
+                    room_agents = connection.execute(
+                        "SELECT id, name FROM agents WHERE room_id = ? "
+                        "ORDER BY name COLLATE NOCASE",
+                        (room_id,),
+                    ).fetchall()
+                    mentioned, _ = find_agent_mentions(reply, room_agents)
+                    mentioned = [target for target in mentioned if target["id"] != agent["id"]]
+                    if not mentioned:
+                        return
+                    fanout = room["max_agent_fanout"]
+                    if len(mentioned) > fanout:
+                        notices.append(
+                            f"Only the first {fanout} agent mentions in one reply can start a response."
+                        )
+                        mentioned = mentioned[:fanout]
+                    budget = item.budget
+                    prompt = (
+                        f"Message from @{agent['name']}: {clip_agent_source_message(reply)}"
+                    )
+                    for target in mentioned:
+                        if budget.epoch != self.room_epoch(room_id):
+                            break
+                        if budget.remaining <= 0:
+                            if not budget.limit_notified:
+                                budget.limit_notified = True
+                                notices.append(
+                                    "Agent follow-up replies are disabled in this chatroom."
+                                    if budget.limit == 0
+                                    else f"Agent discussion stopped after {budget.limit} replies for this user message."
+                                )
+                            break
+                        if self.queued_count(target["id"]) >= MAX_AGENT_QUEUE_ITEMS:
+                            notices.append(
+                                f"@{target['name']} has too many queued messages; this mention was skipped."
+                            )
+                            continue
+                        budget.remaining -= 1
+                        new_items.append(
+                            QueueItem(
+                                room_id=room_id,
+                                agent_id=target["id"],
+                                agent_name=target["name"],
+                                prompt=prompt,
+                                budget=budget,
+                                quote_message_id=item.message_id,
+                            )
+                        )
+            except sqlite3.Error as exc:
+                LOGGER.error("agent_relay_failed type=%s", type(exc).__name__)
+                return
+            self.enqueue_all(new_items)
+        finally:
+            lock.release()
+        if new_items:
+            self.publish_activity(room_id)
+        for notice in notices:
+            self.publish_notice(room_id, notice)
 
     def track_process(
         self, process: subprocess.Popen[bytes], control: AgentWorkControl
@@ -917,8 +1765,12 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def get_query(self, allowed: set[str]) -> dict[str, str]:
+        raw_query = urlsplit(self.path).query
+        if not raw_query:
+            # Python 3.10's strict parse_qs rejects an empty query string.
+            return {}
         try:
-            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True, strict_parsing=True)
+            query = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True)
         except ValueError as exc:
             raise RequestError(400, "Invalid query parameters.") from exc
         if set(query) - allowed or any(len(values) != 1 for values in query.values()):
@@ -942,7 +1794,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
 
     def route_get(self) -> None:
         path = urlsplit(self.path).path
-        if path == "/":
+        if path == "/" or (path.startswith("/rooms/") and len(path) > len("/rooms/")):
             self.send_bytes(200, (STATIC_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
             return
         if path == "/static/app.js":
@@ -958,6 +1810,18 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             else:
                 session_token, _ = session
             self.send_session(session_token)
+            return
+        if path == "/api/room-templates":
+            self.require_session()
+            self.send_json(
+                200,
+                {
+                    "templates": [
+                        room_template_payload(template_id, template)
+                        for template_id, template in ROOM_TEMPLATES.items()
+                    ]
+                },
+            )
             return
         if path == "/api/rooms":
             self.require_session()
@@ -1014,13 +1878,14 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                               agents.runtime, agents.reasoning_effort,
                               agents.sandbox, agents.ask_for_approval,
                               agents.codex_thread_id, agents.pi_session_id,
+                              agents.instructions,
                               agents.created_at, agents.updated_at,
                               COUNT(messages.id) AS message_count
                        FROM agents
                        LEFT JOIN messages ON messages.agent_id = agents.id
                        WHERE agents.room_id = ?
                        GROUP BY agents.id
-                       ORDER BY agents.created_at ASC, agents.id ASC""",
+                       ORDER BY agents.created_at ASC, agents.rowid ASC""",
                     (room_id,),
                 ).fetchall()
             self.send_json(
@@ -1043,6 +1908,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                             "reasoningEffort": row["reasoning_effort"],
                             "sandbox": row["sandbox"],
                             "askForApproval": row["ask_for_approval"],
+                            "instructions": row["instructions"],
                             "hasSession": (
                                 row["codex_thread_id"] is not None
                                 or row["pi_session_id"] is not None
@@ -1077,71 +1943,64 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     raise RequestError(404, "Chatroom not found.")
                 if before is None:
                     rows = connection.execute(
-                        """SELECT message.id, message.agent_id, message.quote_message_id,
-                                  message.role, message.author_name, message.content,
-                                  message.status, message.created_at,
-                                  quoted.role AS quote_role,
-                                  quoted.author_name AS quote_author_name,
-                                  quoted.content AS quote_content
-                           FROM messages AS message
-                           LEFT JOIN messages AS quoted
-                             ON quoted.id = message.quote_message_id
-                            AND quoted.room_id = message.room_id
-                           WHERE message.room_id = ?
-                           ORDER BY message.id DESC LIMIT ?""",
+                        MESSAGE_SELECT
+                        + " WHERE message.room_id = ? ORDER BY message.id DESC LIMIT ?",
                         (room_id, limit),
                     ).fetchall()
                 else:
                     rows = connection.execute(
-                        """SELECT message.id, message.agent_id, message.quote_message_id,
-                                  message.role, message.author_name, message.content,
-                                  message.status, message.created_at,
-                                  quoted.role AS quote_role,
-                                  quoted.author_name AS quote_author_name,
-                                  quoted.content AS quote_content
-                           FROM messages AS message
-                           LEFT JOIN messages AS quoted
-                             ON quoted.id = message.quote_message_id
-                            AND quoted.room_id = message.room_id
-                           WHERE message.room_id = ? AND message.id < ?
-                           ORDER BY message.id DESC LIMIT ?""",
+                        MESSAGE_SELECT
+                        + " WHERE message.room_id = ? AND message.id < ?"
+                        " ORDER BY message.id DESC LIMIT ?",
                         (room_id, before, limit),
                     ).fetchall()
             has_more = len(rows) == limit
-            rows = list(reversed(rows))
-            messages = [
-                {
-                    "id": row["id"],
-                    "agentId": row["agent_id"],
-                    "role": row["role"],
-                    "authorName": row["author_name"],
-                    "content": row["content"],
-                    "quote": (
-                        {
-                            "id": row["quote_message_id"],
-                            "role": row["quote_role"],
-                            "authorName": row["quote_author_name"],
-                            "content": row["quote_content"],
-                        }
-                        if row["quote_message_id"] is not None and row["quote_role"] is not None
-                        else None
-                    ),
-                    "status": row["status"],
-                    "createdAt": iso_timestamp(row["created_at"]),
-                }
-                for row in rows
-            ]
+            messages = self.chatroom_server.message_payloads(list(reversed(rows)))
             self.send_json(
                 200,
                 {
                     "messages": messages,
-                    "activeWorkIds": self.chatroom_server.active_work_ids(room_id),
+                    "activeCount": self.chatroom_server.active_count(room_id),
                     "hasMore": has_more,
                     "nextBefore": messages[0]["id"] if messages else None,
                 },
             )
             return
+
+        match = re.fullmatch(r"/api/rooms/([0-9a-fA-F-]{36})/events", path)
+        if match:
+            self.require_session()
+            room_id = canonical_uuid(match.group(1))
+            if room_id is None:
+                raise RequestError(404, "Chatroom not found.")
+            self.get_query(set())
+            self.stream_room_events(room_id)
+            return
         raise RequestError(404, "Page not found.")
+
+    def stream_room_events(self, room_id: str) -> None:
+        server = self.chatroom_server
+        subscriber, snapshot = server.subscribe(room_id)
+        try:
+            self.begin_event_stream()
+            if not self.send_raw(b"retry: 1000\n\n") or not self.send_event(snapshot):
+                return
+            while True:
+                events, overflow, closed = server.next_events(
+                    subscriber, EVENT_KEEPALIVE_SECONDS
+                )
+                for event in events:
+                    if not self.send_event(event):
+                        return
+                if overflow:
+                    self.send_event({"type": "resync"})
+                    return
+                if closed:
+                    return
+                if not events and not self.send_raw(b": keepalive\n\n"):
+                    return
+        finally:
+            server.unsubscribe(subscriber)
 
     def do_POST(self) -> None:
         try:
@@ -1173,16 +2032,12 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 raise RequestError(404, "Chatroom not found.")
             self.create_agent(room_id)
             return
-        match = re.fullmatch(
-            r"/api/rooms/([0-9a-fA-F-]{36})/work/([0-9a-fA-F-]{36})/stop",
-            path,
-        )
+        match = re.fullmatch(r"/api/rooms/([0-9a-fA-F-]{36})/stop", path)
         if match:
             room_id = canonical_uuid(match.group(1))
-            work_id = canonical_uuid(match.group(2))
-            if room_id is None or work_id is None:
-                raise RequestError(404, "Agent work not found.")
-            self.stop_agent_work(room_id, work_id)
+            if room_id is None:
+                raise RequestError(404, "Chatroom not found.")
+            self.stop_room_work(room_id)
             return
         match = re.fullmatch(r"/api/rooms/([0-9a-fA-F-]{36})/messages", path)
         if match:
@@ -1265,9 +2120,32 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             "name",
             "maxAgentFanout",
             "maxAgentChatTurns",
+            "template",
+            "agents",
         }:
             raise RequestError(400, "Invalid chatroom details.")
         name = self.valid_room_name(payload["name"])
+        template_id = payload.get("template")
+        if template_id is not None and (
+            not isinstance(template_id, str) or template_id not in ROOM_TEMPLATES
+        ):
+            raise RequestError(400, "Unknown chatroom template.")
+        agents_payload = payload.get("agents", [])
+        if not isinstance(agents_payload, list) or len(agents_payload) > MAX_ROOM_CREATE_AGENTS:
+            raise RequestError(400, f"A chatroom can start with at most {MAX_ROOM_CREATE_AGENTS} agents.")
+        template_agents: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for index, agent_payload in enumerate(agents_payload, start=1):
+            try:
+                agent = self.valid_agent_settings(agent_payload)
+            except RequestError as exc:
+                raise RequestError(exc.status, f"Agent {index}: {exc.message}") from None
+            key = agent["name"].casefold()
+            if key in seen_names:
+                raise RequestError(409, f"Agent {index}: an agent named {agent['name']} is already in this list.")
+            seen_names.add(key)
+            agent["id"] = str(uuid.uuid4())
+            template_agents.append(agent)
         max_agent_fanout = self.valid_room_limit(
             payload.get("maxAgentFanout", DEFAULT_ROOM_AGENT_FANOUT),
             "Max agents per message",
@@ -1279,14 +2157,36 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         )
         now = int(time.time())
         room_id = str(uuid.uuid4())
-        with database(self.settings.db_path) as connection:
-            connection.execute(
-                """INSERT INTO chatrooms
-                   (id, name, created_at, updated_at, max_agent_fanout, max_agent_chat_turns)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (room_id, name, now, now, max_agent_fanout, max_agent_chat_turns),
-            )
+        try:
+            with database(self.settings.db_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self.ensure_room_name_available(connection, name, None)
+                connection.execute(
+                    """INSERT INTO chatrooms
+                       (id, name, created_at, updated_at, max_agent_fanout, max_agent_chat_turns)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (room_id, name, now, now, max_agent_fanout, max_agent_chat_turns),
+                )
+                # Template agents are created in the same transaction as the room.
+                for agent in template_agents:
+                    connection.execute(
+                        """INSERT INTO agents
+                           (id, room_id, name, runtime, model, reasoning_effort,
+                            sandbox, ask_for_approval, instructions, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (agent["id"], room_id, agent["name"], agent["runtime"], agent["model"],
+                         agent["reasoning_effort"], agent["sandbox"],
+                         agent["ask_for_approval"], agent["instructions"], now, now),
+                    )
+        except sqlite3.IntegrityError as exc:
+            if "chatrooms.name" in str(exc):
+                raise RequestError(409, ROOM_NAME_TAKEN) from None
+            raise
         security_event("chatroom_created")
+        if template_id is not None:
+            security_event("chatroom_template_applied")
+        for _ in template_agents:
+            security_event("agent_created")
         self.send_json(
             201,
             {
@@ -1329,19 +2229,26 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         now = int(time.time())
         updates.append("updated_at = ?")
         values.extend((now, room_id))
-        with database(self.settings.db_path) as connection:
-            cursor = connection.execute(
-                f"UPDATE chatrooms SET {', '.join(updates)} WHERE id = ?",
-                values,
-            )
-            if cursor.rowcount == 0:
-                raise RequestError(404, "Chatroom not found.")
-            room = connection.execute(
-                """SELECT id, name, max_agent_fanout, max_agent_chat_turns, updated_at
-                   FROM chatrooms WHERE id = ?""",
-                (room_id,),
-            ).fetchone()
+        try:
+            with database(self.settings.db_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if "name" in payload:
+                    self.ensure_room_name_available(connection, values[0], room_id)
+                cursor = connection.execute(
+                    f"UPDATE chatrooms SET {', '.join(updates)} WHERE id = ?",
+                    values,
+                )
+                if cursor.rowcount == 0:
+                    raise RequestError(404, "Chatroom not found.")
+                room = connection.execute(
+                    """SELECT id, name, max_agent_fanout, max_agent_chat_turns, updated_at
+                       FROM chatrooms WHERE id = ?""",
+                    (room_id,),
+                ).fetchone()
+        except sqlite3.IntegrityError:
+            raise RequestError(409, ROOM_NAME_TAKEN) from None
         security_event("chatroom_settings_updated")
+        self.chatroom_server.publish(room_id, {"type": "room_changed"})
         self.send_json(
             200,
             {
@@ -1356,34 +2263,17 @@ class ChatroomHandler(BaseHTTPRequestHandler):
     def create_agent(self, room_id: str) -> None:
         self.require_session(csrf=True)
         payload = self.read_json_body()
-        if "name" not in payload or not set(payload) <= {
-            "name",
-            "runtime",
-            "model",
-            "reasoningEffort",
-            "sandbox",
-            "askForApproval",
-        }:
-            raise RequestError(400, "Invalid agent details.")
-        name = self.valid_agent_name(payload["name"])
-        runtime = self.valid_agent_runtime(payload.get("runtime", DEFAULT_AGENT_RUNTIME))
-        if runtime == "pi" and self.settings.pi_bin is None:
-            raise RequestError(400, "Pi CLI was not found. Set PI_BIN or add pi to PATH.")
-        model = self.valid_agent_model(payload.get("model", DEFAULT_AGENT_MODEL))
-        reasoning_effort = self.valid_agent_reasoning_effort(
-            payload.get("reasoningEffort", DEFAULT_AGENT_REASONING_EFFORT), runtime
-        )
-        sandbox = self.valid_agent_sandbox(
-            payload.get("sandbox", DEFAULT_AGENT_SANDBOX)
-        )
-        ask_for_approval = self.valid_agent_ask_for_approval(
-            payload.get("askForApproval", DEFAULT_AGENT_ASK_FOR_APPROVAL)
-        )
+        agent = self.valid_agent_settings(payload)
+        name = agent["name"]
+        instructions = agent["instructions"]
+        runtime = agent["runtime"]
+        model = agent["model"]
+        reasoning_effort = agent["reasoning_effort"]
+        sandbox = agent["sandbox"]
+        ask_for_approval = agent["ask_for_approval"]
         now = int(time.time())
         agent_id = str(uuid.uuid4())
-        room_lock = self.chatroom_server.room_lock(room_id)
-        if not room_lock.acquire(blocking=False):
-            raise RequestError(409, "This chatroom is being deleted. Try again shortly.")
+        room_lock = self.chatroom_server.acquire_room_lock(room_id)
         try:
             with database(self.settings.db_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
@@ -1398,10 +2288,10 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 connection.execute(
                     """INSERT INTO agents
                        (id, room_id, name, runtime, model, reasoning_effort,
-                        sandbox, ask_for_approval, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        sandbox, ask_for_approval, instructions, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (agent_id, room_id, name, runtime, model, reasoning_effort,
-                     sandbox, ask_for_approval, now, now),
+                     sandbox, ask_for_approval, instructions, now, now),
                 )
                 connection.execute(
                     "UPDATE chatrooms SET updated_at = ? WHERE id = ?", (now, room_id)
@@ -1409,6 +2299,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         finally:
             room_lock.release()
         security_event("agent_created")
+        self.chatroom_server.publish(room_id, {"type": "room_changed"})
         self.send_json(
             201,
             {
@@ -1420,6 +2311,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     "reasoningEffort": reasoning_effort,
                     "sandbox": sandbox,
                     "askForApproval": ask_for_approval,
+                    "instructions": instructions,
                     "hasSession": False,
                     "createdAt": iso_timestamp(now),
                     "updatedAt": iso_timestamp(now),
@@ -1431,7 +2323,10 @@ class ChatroomHandler(BaseHTTPRequestHandler):
     def rename_agent(self, agent_id: str) -> None:
         self.require_session(csrf=True)
         payload = self.read_json_body()
-        allowed_fields = {"name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval"}
+        allowed_fields = {
+            "name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval",
+            "instructions",
+        }
         if not payload or not set(payload) <= allowed_fields:
             raise RequestError(400, "Invalid agent details.")
         with database(self.settings.db_path) as connection:
@@ -1441,19 +2336,17 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             ).fetchone()
         if agent_room is None:
             raise RequestError(404, "Agent not found.")
-        room_lock = self.chatroom_server.room_lock(agent_room["room_id"])
-        if not room_lock.acquire(blocking=False):
-            raise RequestError(409, "This chatroom is being deleted. Try again shortly.")
+        room_lock = self.chatroom_server.acquire_room_lock(agent_room["room_id"])
         agent_lock = self.chatroom_server.agent_lock(agent_id)
         if not agent_lock.acquire(blocking=False):
             room_lock.release()
-            raise RequestError(409, "Wait for this agent to finish its reply before changing its settings.")
+            raise RequestError(409, "Wait for this agent to finish its current reply before changing its settings.")
         try:
             with database(self.settings.db_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 agent = connection.execute(
                     "SELECT room_id, name, runtime, model, reasoning_effort, "
-                    "sandbox, ask_for_approval, codex_thread_id, pi_session_id "
+                    "sandbox, ask_for_approval, codex_thread_id, pi_session_id, instructions "
                     "FROM agents WHERE id = ?",
                     (agent_id,),
                 ).fetchone()
@@ -1473,6 +2366,21 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 ask_for_approval = self.valid_agent_ask_for_approval(
                     payload.get("askForApproval", agent["ask_for_approval"])
                 )
+                instructions = self.valid_agent_instructions(
+                    payload.get("instructions", agent["instructions"])
+                )
+                # Codex fixes developer_instructions when its session is created and
+                # ignores new values on resume, so they can only change together
+                # with a runtime switch (which starts a new session).
+                if (
+                    instructions != agent["instructions"]
+                    and runtime == "codex"
+                    and agent["runtime"] == "codex"
+                ):
+                    raise RequestError(
+                        400,
+                        "Codex agent instructions are fixed when the agent is created and cannot be changed.",
+                    )
                 names = connection.execute(
                     "SELECT id, name FROM agents WHERE room_id = ? AND id <> ?",
                     (agent["room_id"], agent_id),
@@ -1509,20 +2417,23 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             with database(self.settings.db_path) as connection:
                 cursor = connection.execute(
                     "UPDATE agents SET name = ?, runtime = ?, model = ?, reasoning_effort = ?, "
-                    "sandbox = ?, ask_for_approval = ?, "
+                    "sandbox = ?, ask_for_approval = ?, instructions = ?, "
                     "codex_thread_id = CASE WHEN ? THEN NULL ELSE codex_thread_id END, "
                     "pi_session_id = CASE WHEN ? THEN NULL ELSE pi_session_id END, "
                     "updated_at = ? WHERE id = ?",
                     (name, runtime, model, reasoning_effort, sandbox, ask_for_approval,
-                     runtime_changed, runtime_changed, now, agent_id),
+                     instructions, runtime_changed, runtime_changed, now, agent_id),
                 )
             if cursor.rowcount == 0:
                 raise RequestError(404, "Agent not found.")
         finally:
             agent_lock.release()
             room_lock.release()
+        self.chatroom_server.publish(agent["room_id"], {"type": "room_changed"})
         if name != agent["name"]:
             security_event("agent_renamed")
+        if instructions != agent["instructions"]:
+            security_event("agent_instructions_updated")
         if runtime != agent["runtime"] or model != agent["model"] or reasoning_effort != agent["reasoning_effort"] \
                 or sandbox != agent["sandbox"] or ask_for_approval != agent["ask_for_approval"]:
             security_event("agent_runtime_settings_updated")
@@ -1536,9 +2447,19 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 "reasoningEffort": reasoning_effort,
                 "sandbox": sandbox,
                 "askForApproval": ask_for_approval,
+                "instructions": instructions,
                 "updatedAt": iso_timestamp(now),
             },
         )
+
+    @staticmethod
+    def ensure_room_name_available(
+        connection: sqlite3.Connection, name: str, room_id: str | None
+    ) -> None:
+        key = room_name_key(name)
+        rows = connection.execute("SELECT id, name FROM chatrooms").fetchall()
+        if any(row["id"] != room_id and room_name_key(row["name"]) == key for row in rows):
+            raise RequestError(409, ROOM_NAME_TAKEN)
 
     @staticmethod
     def valid_room_name(value: Any) -> str:
@@ -1553,6 +2474,9 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             or any(unicodedata.category(char) in {"Cc", "Cf"} for char in name)
         ):
             raise RequestError(400, "Chatroom name must be 1 to 80 printable characters.")
+        if name in {".", ".."}:
+            # Browsers collapse these URL path segments, so the room URL would break.
+            raise RequestError(400, "Chatroom name cannot be . or ..")
         return name
 
     @staticmethod
@@ -1583,13 +2507,15 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             ).fetchone()
         if agent_room is None:
             raise RequestError(404, "Agent not found.")
-        room_lock = self.chatroom_server.room_lock(agent_room["room_id"])
-        if not room_lock.acquire(blocking=False):
-            raise RequestError(409, "This chatroom is being deleted. Try again shortly.")
-        lock = self.chatroom_server.agent_lock(agent_id)
-        if not lock.acquire(blocking=False):
+        server = self.chatroom_server
+        room_id = agent_room["room_id"]
+        room_lock = server.acquire_room_lock(room_id)
+        # Clear the agent's queue and stop its running reply before deleting it.
+        server.cancel_agent(agent_id)
+        lock = server.agent_lock(agent_id)
+        if not lock.acquire(timeout=AGENT_STOP_WAIT_SECONDS):
             room_lock.release()
-            raise RequestError(409, "Wait for this agent to finish its reply before deleting it.")
+            raise RequestError(409, "This agent is still stopping. Try again shortly.")
         try:
             with database(self.settings.db_path) as connection:
                 row = connection.execute(
@@ -1628,13 +2554,13 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         finally:
             lock.release()
             room_lock.release()
+        server.forget_idle_workers([agent_id])
+        server.publish(room_id, {"type": "room_changed"})
 
     def delete_room(self, room_id: str) -> None:
         self.require_session(csrf=True)
         server = self.chatroom_server
-        room_lock = server.room_lock(room_id)
-        if not room_lock.acquire(blocking=False):
-            raise RequestError(409, "This chatroom is already being deleted. Try again shortly.")
+        room_lock = server.acquire_room_lock(room_id)
 
         agent_locks: list[threading.Lock] = []
         try:
@@ -1650,12 +2576,13 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     (room_id,),
                 ).fetchall()
 
+            server.stop_room(room_id)
             for agent in agents:
                 lock = server.agent_lock(agent["id"])
-                if not lock.acquire(blocking=False):
+                if not lock.acquire(timeout=AGENT_STOP_WAIT_SECONDS):
                     raise RequestError(
                         409,
-                        "Wait for this chatroom's agents to finish replying before deleting it.",
+                        "This chatroom's agents are still stopping. Try again shortly.",
                     )
                 agent_locks.append(lock)
 
@@ -1717,6 +2644,8 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             for lock in reversed(agent_locks):
                 lock.release()
             room_lock.release()
+        server.forget_idle_workers([agent["id"] for agent in agents])
+        server.close_room_subscribers(room_id, {"type": "room_deleted"})
 
     @staticmethod
     def valid_agent_name(value: Any) -> str:
@@ -1734,14 +2663,54 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Agent name must be 1 to 60 printable characters and cannot contain @.")
         return name
 
+    def valid_agent_settings(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict) or "name" not in payload or not set(payload) <= AGENT_SETTING_FIELDS:
+            raise RequestError(400, "Invalid agent details.")
+        runtime = self.valid_agent_runtime(payload.get("runtime", DEFAULT_AGENT_RUNTIME))
+        if runtime == "pi" and self.settings.pi_bin is None:
+            raise RequestError(400, "Pi CLI was not found. Set PI_BIN or add pi to PATH.")
+        return {
+            "name": self.valid_agent_name(payload["name"]),
+            "runtime": runtime,
+            "model": self.valid_agent_model(payload.get("model", DEFAULT_AGENT_MODEL)),
+            "reasoning_effort": self.valid_agent_reasoning_effort(
+                payload.get("reasoningEffort", DEFAULT_AGENT_REASONING_EFFORT), runtime
+            ),
+            "sandbox": self.valid_agent_sandbox(payload.get("sandbox", DEFAULT_AGENT_SANDBOX)),
+            "ask_for_approval": self.valid_agent_ask_for_approval(
+                payload.get("askForApproval", DEFAULT_AGENT_ASK_FOR_APPROVAL)
+            ),
+            "instructions": self.valid_agent_instructions(payload.get("instructions", "")),
+        }
+
+    @staticmethod
+    def valid_agent_instructions(value: Any) -> str:
+        if not isinstance(value, str):
+            raise RequestError(400, "Agent instructions must be text.")
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise RequestError(400, "Agent instructions contain invalid characters.")
+        text = unicodedata.normalize("NFC", value.replace("\r\n", "\n")).strip()
+        if len(text) > MAX_AGENT_INSTRUCTIONS_CHARS:
+            raise RequestError(
+                400, f"Agent instructions must be at most {MAX_AGENT_INSTRUCTIONS_CHARS} characters."
+            )
+        if any(
+            unicodedata.category(char) == "Cc" and char not in "\n\t" for char in text
+        ):
+            raise RequestError(400, "Agent instructions contain control characters.")
+        return text
+
     @staticmethod
     def valid_agent_model(value: Any) -> str:
-        if (
-            not isinstance(value, str)
-            or len(value) > MAX_AGENT_MODEL_CHARS
-            or AGENT_MODEL_PATTERN.fullmatch(value) is None
+        if not isinstance(value, str):
+            raise RequestError(400, "Model must be text.")
+        value = value.strip()
+        if value and (
+            len(value) > MAX_AGENT_MODEL_CHARS or AGENT_MODEL_PATTERN.fullmatch(value) is None
         ):
-            raise RequestError(400, "Model must be a 1 to 100 character model identifier.")
+            raise RequestError(
+                400, "Model must be empty (CLI default) or a model identifier of up to 100 characters."
+            )
         return value
 
     @staticmethod
@@ -1769,17 +2738,20 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Unsupported approval mode.")
         return value
 
-    def stop_agent_work(self, room_id: str, work_id: str) -> None:
-        self.require_session(csrf=True)
-        if self.read_json_body():
-            raise RequestError(400, "Invalid stop request.")
+    def require_room(self, room_id: str) -> None:
         with database(self.settings.db_path) as connection:
             room = connection.execute(
                 "SELECT id FROM chatrooms WHERE id = ?", (room_id,)
             ).fetchone()
         if room is None:
             raise RequestError(404, "Chatroom not found.")
-        stopping = self.chatroom_server.stop_work(room_id, work_id)
+
+    def stop_room_work(self, room_id: str) -> None:
+        self.require_session(csrf=True)
+        if self.read_json_body():
+            raise RequestError(400, "Invalid stop request.")
+        self.require_room(room_id)
+        stopping = self.chatroom_server.stop_room(room_id)
         if stopping:
             security_event("agent_work_stop_requested")
         self.send_json(200, {"stopping": stopping})
@@ -1788,35 +2760,32 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         self.require_session(csrf=True)
         payload = self.read_json_body()
         user_author_name = "You"
-        quoted_message = None
         quote_message_id = None
-        if (
+        if not (
             "message" in payload
-            and set(payload) <= {"message", "quoteMessageId", "workId"}
+            and set(payload) <= {"message", "quoteMessageId"}
             and isinstance(payload["message"], str)
         ):
-            message = payload["message"]
-            if any(0xD800 <= ord(char) <= 0xDFFF for char in message):
-                raise RequestError(400, "Message contains invalid characters.")
-            message = unicodedata.normalize("NFC", message)
-            if not message.strip() or len(message) > MAX_MESSAGE_CHARS:
-                raise RequestError(400, "Message must contain 1 to 20000 characters.")
-            if "quoteMessageId" in payload:
-                quote_message_id = payload["quoteMessageId"]
-                if (
-                    type(quote_message_id) is not int
-                    or quote_message_id < 1
-                    or quote_message_id > 9_223_372_036_854_775_807
-                ):
-                    raise RequestError(400, "Invalid quoted message.")
-            work_id = (
-                canonical_uuid(payload["workId"])
-                if "workId" in payload
-                else str(uuid.uuid4())
-            )
-            if work_id is None:
-                raise RequestError(400, "Invalid agent work id.")
+            raise RequestError(400, "Invalid message.")
+        message = payload["message"]
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in message):
+            raise RequestError(400, "Message contains invalid characters.")
+        message = unicodedata.normalize("NFC", message)
+        if not message.strip() or len(message) > MAX_MESSAGE_CHARS:
+            raise RequestError(400, "Message must contain 1 to 20000 characters.")
+        if "quoteMessageId" in payload:
+            quote_message_id = payload["quoteMessageId"]
+            if (
+                type(quote_message_id) is not int
+                or quote_message_id < 1
+                or quote_message_id > 9_223_372_036_854_775_807
+            ):
+                raise RequestError(400, "Invalid quoted message.")
 
+        server = self.chatroom_server
+        room_lock = server.acquire_room_lock(room_id)
+        items: list[QueueItem] = []
+        try:
             with database(self.settings.db_path) as connection:
                 room = connection.execute(
                     """SELECT id, max_agent_fanout, max_agent_chat_turns
@@ -1825,122 +2794,75 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 ).fetchone()
                 if room is None:
                     raise RequestError(404, "Chatroom not found.")
-                max_agent_fanout = room["max_agent_fanout"]
-                max_agent_chat_turns = room["max_agent_chat_turns"]
                 agents = connection.execute(
-                    "SELECT id, name, runtime, model, reasoning_effort, "
-                    "codex_thread_id, pi_session_id "
-                    "FROM agents WHERE room_id = ?",
-                    (room_id,),
+                    "SELECT id, name FROM agents WHERE room_id = ?", (room_id,)
                 ).fetchall()
+                quoted_message = None
                 if quote_message_id is not None:
                     quoted_message = connection.execute(
                         """SELECT role, author_name, content, status
                            FROM messages WHERE id = ? AND room_id = ?""",
                         (quote_message_id, room_id),
                     ).fetchone()
-            if not agents:
-                raise RequestError(400, "Add an agent to this chatroom before sending a message.")
-            if quote_message_id is not None:
-                if quoted_message is None:
-                    raise RequestError(404, "Quoted message not found.")
-                if quoted_message["role"] not in {"user", "assistant"} or quoted_message["status"] != "complete":
-                    raise RequestError(400, "Only completed messages can be quoted.")
-                quoted_content = quoted_message["content"]
-                if (
-                    not quoted_content
-                    or len(quoted_content) > MAX_REPLY_CHARS
-                    or any(0xD800 <= ord(char) <= 0xDFFF for char in quoted_content)
-                ):
-                    raise RequestError(400, "This message cannot be quoted.")
-            targets, mention_spans = resolve_agent_mentions(message, agents)
-            if len(targets) > max_agent_fanout:
-                raise RequestError(
-                    400, f"Mention at most {max_agent_fanout} agents in one message."
-                )
-            prompt = message
-            for start, end in reversed(mention_spans):
-                prompt = prompt[:start] + prompt[end:]
-            prompt = prompt.strip()
-            if not prompt:
-                raise RequestError(400, "Add a message after the agent mentions.")
-            message_prompt = prompt
-            prompt = ""
-            if quoted_message is not None:
-                quoted_context = json.dumps(
-                    {
-                        "role": quoted_message["role"],
-                        "author": quoted_message["author_name"],
-                        "content": quoted_content,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                prompt = (
-                    "The user quoted an earlier chat message as context: "
-                    f"{quoted_context}\n\n"
-                    f"{prompt}"
-                )
-            prompt += f"User's new prompt:\n{message_prompt}"
-        else:
-            raise RequestError(400, "Invalid message.")
+                if not agents:
+                    raise RequestError(400, "Add an agent to this chatroom before sending a message.")
+                if quote_message_id is not None:
+                    if quoted_message is None:
+                        raise RequestError(404, "Quoted message not found.")
+                    if (
+                        quoted_message["role"] not in {"user", "assistant"}
+                        or quoted_message["status"] != "complete"
+                    ):
+                        raise RequestError(400, "Only completed messages can be quoted.")
+                    quoted_content = quoted_message["content"]
+                    if (
+                        not quoted_content
+                        or len(quoted_content) > MAX_REPLY_CHARS
+                        or any(0xD800 <= ord(char) <= 0xDFFF for char in quoted_content)
+                    ):
+                        raise RequestError(400, "This message cannot be quoted.")
+                targets, mention_spans = resolve_agent_mentions(message, agents)
+                if len(targets) > room["max_agent_fanout"]:
+                    raise RequestError(
+                        400, f"Mention at most {room['max_agent_fanout']} agents in one message."
+                    )
+                message_prompt = message
+                for start, end in reversed(mention_spans):
+                    message_prompt = message_prompt[:start] + message_prompt[end:]
+                message_prompt = message_prompt.strip()
+                if not message_prompt:
+                    raise RequestError(400, "Add a message after the agent mentions.")
+                prompt = ""
+                if quoted_message is not None:
+                    quoted_context = json.dumps(
+                        {
+                            "role": quoted_message["role"],
+                            "author": quoted_message["author_name"],
+                            "content": quoted_message["content"],
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    prompt = (
+                        "The user quoted an earlier chat message as context: "
+                        f"{quoted_context}\n\n"
+                    )
+                prompt += f"User's new prompt:\n{message_prompt}"
 
-        server = self.chatroom_server
-        reservations: list[dict[str, Any]] = []
-        reservations_guard = threading.Lock()
-        tasks: list[dict[str, Any]] = []
-        work_control: AgentWorkControl | None = None
-
-        def release_reservation(reservation: dict[str, Any]) -> None:
-            with reservations_guard:
-                if not reservation["active"]:
-                    return
-                reservation["active"] = False
-                has_slot = reservation["slot"]
-            reservation["lock"].release()
-            if has_slot:
-                server.turn_slots.release()
-
-        try:
-            for target in sorted(targets, key=lambda item: item["id"]):
-                lock = server.agent_lock(target["id"])
-                if not lock.acquire(blocking=False):
-                    raise RequestError(409, f"Agent {target['name']} is already replying.")
-                reservations.append({"lock": lock, "slot": False, "active": True})
-
-            with server.turn_slots_guard:
-                acquired_slots = 0
-                for _ in targets:
-                    if not server.turn_slots.acquire(blocking=False):
-                        for _ in range(acquired_slots):
-                            server.turn_slots.release()
-                        raise RequestError(429, "The chat service is busy. Try again shortly.")
-                    acquired_slots += 1
-                for reservation in reservations:
-                    reservation["slot"] = True
-
-            work_control = server.register_work(room_id, work_id)
-
-            reservations_by_agent = {
-                target["id"]: reservation
-                for target, reservation in zip(
-                    sorted(targets, key=lambda item: item["id"]), reservations
-                )
-            }
-            now = int(time.time())
-            with database(self.settings.db_path) as connection:
-                current_by_id = {}
                 for target in targets:
-                    agent = connection.execute(
-                        "SELECT id, name, runtime, model, reasoning_effort, "
-                        "sandbox, ask_for_approval, codex_thread_id, pi_session_id "
-                        "FROM agents WHERE room_id = ? AND id = ?",
-                        (room_id, target["id"]),
-                    ).fetchone()
-                    if agent is not None:
-                        current_by_id[agent["id"]] = agent
-                if len(current_by_id) != len(targets):
-                    raise RequestError(404, "One or more agents were removed. Refresh and try again.")
+                    if server.queued_count(target["id"]) >= MAX_AGENT_QUEUE_ITEMS:
+                        raise RequestError(
+                            429,
+                            f"@{target['name']} already has {MAX_AGENT_QUEUE_ITEMS} queued "
+                            "messages. Try again after it catches up.",
+                        )
+
+                budget = ReplyBudget(
+                    limit=room["max_agent_chat_turns"],
+                    remaining=room["max_agent_chat_turns"],
+                    epoch=server.room_epoch(room_id),
+                )
+                now = int(time.time())
                 user_cursor = connection.execute(
                     """INSERT INTO messages
                        (room_id, agent_id, quote_message_id, role, author_name,
@@ -1948,418 +2870,39 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                        VALUES (?, NULL, ?, 'user', ?, ?, 'complete', ?)""",
                     (room_id, quote_message_id, user_author_name, message, now),
                 )
-                for target in targets:
-                    agent = current_by_id[target["id"]]
-                    cursor = connection.execute(
-                        """INSERT INTO messages
-                           (room_id, agent_id, role, author_name, content, status, created_at)
-                           VALUES (?, ?, 'assistant', ?, '', 'pending', ?)""",
-                        (room_id, agent["id"], agent["name"], now),
+                user_message_id = user_cursor.lastrowid
+                items = [
+                    QueueItem(
+                        room_id=room_id,
+                        agent_id=target["id"],
+                        agent_name=target["name"],
+                        prompt=prompt,
+                        budget=budget,
                     )
-                    tasks.append(
-                        {
-                            "assistant_id": cursor.lastrowid,
-                            "user_message_id": user_cursor.lastrowid,
-                            "agent_id": agent["id"],
-                            "agent_name": agent["name"],
-                            "runtime": agent["runtime"],
-                            "model": agent["model"],
-                            "reasoning_effort": agent["reasoning_effort"],
-                            "sandbox": agent["sandbox"],
-                            "ask_for_approval": agent["ask_for_approval"],
-                            "thread_id": agent["codex_thread_id"],
-                            "pi_session_id": agent["pi_session_id"],
-                        }
-                    )
-                    connection.execute(
-                        "UPDATE agents SET updated_at = ? WHERE id = ?",
-                        (now, agent["id"]),
-                    )
-                connection.execute("UPDATE chatrooms SET updated_at = ? WHERE id = ?", (now, room_id))
-
-            self.begin_event_stream()
-            self.send_event({"type": "work_started", "workId": work_id})
-            for task in tasks:
-                self.send_event(
-                    {
-                        "type": "started",
-                        "assistantId": task["assistant_id"],
-                        "agentId": task["agent_id"],
-                        "agentName": task["agent_name"],
-                        "userMessageId": task["user_message_id"],
-                        "userAuthorName": user_author_name,
-                    }
-                )
-
-            def run_target(
-                task: dict[str, Any],
-                agent_prompt: str | None = None,
-                system_prompt: str | None = None,
-            ) -> None:
-                assistant_id = task["assistant_id"]
-                agent_id = task["agent_id"]
-                header = system_prompt or agent_prompt_header(
-                    agent_id, task["agent_name"], agents
-                )
-                target_prompt = prompt if agent_prompt is None else agent_prompt
-                reply = ""
-                streamed_reply_parts: list[str] = []
-                success = False
-                last_checkpoint_at = 0.0
-
-                def forward_delta(text: str) -> None:
-                    nonlocal last_checkpoint_at
-                    streamed_reply_parts.append(text)
-                    self.send_event(
-                        {"type": "delta", "assistantId": assistant_id, "text": text}
-                    )
-                    now = time.monotonic()
-                    if not text or now - last_checkpoint_at < 0.25:
-                        return
-                    last_checkpoint_at = now
-                    try:
-                        with database(self.settings.db_path) as connection:
-                            connection.execute(
-                                "UPDATE messages SET content = ? "
-                                "WHERE id = ? AND agent_id = ? AND status = 'pending'",
-                                (
-                                    "".join(streamed_reply_parts)[:MAX_REPLY_CHARS],
-                                    assistant_id,
-                                    agent_id,
-                                ),
-                            )
-                    except sqlite3.Error as exc:
-                        LOGGER.error(
-                            "agent_stream_checkpoint_failed type=%s",
-                            type(exc).__name__,
-                        )
-
-                try:
-                    failure_message = GENERIC_AGENT_ERROR
-                    work_control.check_cancelled()
-                    session_id, reply = run_agent_turn(
-                        server=server,
-                        agent_id=agent_id,
-                        runtime=task["runtime"],
-                        system_prompt=header,
-                        existing_codex_thread_id=task["thread_id"],
-                        existing_pi_session_id=task["pi_session_id"],
-                        model=task["model"],
-                        reasoning_effort=task["reasoning_effort"],
-                        sandbox=task["sandbox"],
-                        ask_for_approval=task["ask_for_approval"],
-                        prompt=target_prompt,
-                        work_control=work_control,
-                        on_delta=forward_delta,
-                    )
-                    success = bool(reply.strip()) and session_id is not None
-                except Exception as exc:
-                    if not work_control.is_cancelled():
-                        failure_message = agent_failure_message(
-                            exc, self.settings.agent_timeout_seconds
-                        )
-                        LOGGER.error(
-                            "agent_turn_failed runtime=%s type=%s",
-                            task["runtime"],
-                            type(exc).__name__,
-                        )
-
-                stopped = work_control.is_cancelled()
-                if stopped:
-                    success = False
-                    if not reply:
-                        reply = "".join(streamed_reply_parts)
-                status = "stopped" if stopped else "complete" if success else "error"
-                stored_reply = reply[:MAX_REPLY_CHARS]
-                if stopped and not stored_reply:
-                    stored_reply = "Stopped by you."
-                elif not success and not stored_reply:
-                    stored_reply = failure_message
-                try:
-                    with database(self.settings.db_path) as connection:
-                        cursor = connection.execute(
-                            "UPDATE messages SET content = ?, status = ? "
-                            "WHERE id = ? AND agent_id = ? AND status = 'pending'",
-                            (stored_reply, status, assistant_id, agent_id),
-                        )
-                        if cursor.rowcount != 1:
-                            raise sqlite3.DatabaseError("Pending reply was not found.")
-                        connection.execute(
-                            "UPDATE agents SET updated_at = ? WHERE id = ?",
-                            (int(time.time()), agent_id),
-                        )
-                        connection.execute(
-                            "UPDATE chatrooms SET updated_at = ? WHERE id = ?",
-                            (int(time.time()), room_id),
-                        )
-                except sqlite3.Error as exc:
-                    LOGGER.error("agent_reply_save_failed type=%s", type(exc).__name__)
-                    success = False
-                    status = "error"
-                    stored_reply = GENERIC_AGENT_ERROR
-
-                task["reply"] = stored_reply
-                task["success"] = success
-                task["status"] = status
-                if status == "stopped":
-                    self.send_event({"type": "stopped", "assistantId": assistant_id})
-                elif success:
-                    self.send_event(
-                        {
-                            "type": "done",
-                            "assistantId": assistant_id,
-                        }
-                    )
-                else:
-                    self.send_event(
-                        {
-                            "type": "error",
-                            "assistantId": assistant_id,
-                            "message": failure_message,
-                        }
-                    )
-
-            def run_reserved_target(task: dict[str, Any]) -> None:
-                try:
-                    run_target(task)
-                except Exception as exc:
-                    LOGGER.error("agent_task_failed type=%s", type(exc).__name__)
-                    self.send_event(
-                        {
-                            "type": "error",
-                            "assistantId": task["assistant_id"],
-                            "message": GENERIC_AGENT_ERROR,
-                        }
-                    )
-                finally:
-                    release_reservation(reservations_by_agent[task["agent_id"]])
-
-            with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
-                futures = [executor.submit(run_reserved_target, task) for task in tasks]
-                for future in futures:
-                    future.result()
-
-            pending_mentions: deque[dict[str, Any]] = deque()
-
-            def enqueue_agent_mentions(source_task: dict[str, Any]) -> None:
-                with database(self.settings.db_path) as connection:
-                    room_agents = connection.execute(
-                        "SELECT id, name FROM agents WHERE room_id = ? ORDER BY name COLLATE NOCASE",
-                        (room_id,),
-                    ).fetchall()
-                mentioned, _ = find_agent_mentions(source_task["reply"], room_agents)
-                mentioned = [
-                    target for target in mentioned if target["id"] != source_task["agent_id"]
+                    for target in targets
                 ]
-                if len(mentioned) > max_agent_fanout:
-                    self.send_event(
-                        {
-                            "type": "notice",
-                            "message": f"Only the first {max_agent_fanout} agent mentions in one reply can start a response.",
-                        }
-                    )
-                for target in mentioned[:max_agent_fanout]:
-                    pending_mentions.append(
-                        {
-                            "agent_id": target["id"],
-                            "agent_name": target["name"],
-                            "source_id": source_task["assistant_id"],
-                            "source_name": source_task["agent_name"],
-                        }
-                    )
-
-            for task in tasks:
-                if work_control.is_cancelled():
-                    break
-                if task.get("success"):
-                    enqueue_agent_mentions(task)
-
-            followup_count = 0
-            while (
-                pending_mentions
-                and followup_count < max_agent_chat_turns
-                and not work_control.is_cancelled()
-            ):
-                mention = pending_mentions.popleft()
-                if work_control.is_cancelled():
-                    break
-                agent_lock = server.agent_lock(mention["agent_id"])
-                if not agent_lock.acquire(blocking=False):
-                    self.send_event(
-                        {
-                            "type": "notice",
-                            "message": f"@{mention['agent_name']} is already replying; this mention was skipped.",
-                        }
-                    )
-                    continue
-                followup_reservation = {
-                    "lock": agent_lock,
-                    "slot": False,
-                    "active": True,
-                }
-                if not server.turn_slots.acquire(blocking=False):
-                    release_reservation(followup_reservation)
-                    self.send_event(
-                        {
-                            "type": "notice",
-                            "message": "The chat service is busy; this agent mention was skipped.",
-                        }
-                    )
-                    continue
-                followup_reservation["slot"] = True
-                try:
-                    if work_control.is_cancelled():
-                        continue
-                    with database(self.settings.db_path) as connection:
-                        agent = connection.execute(
-                            "SELECT id, room_id, name, runtime, model, reasoning_effort, "
-                            "sandbox, ask_for_approval, codex_thread_id, pi_session_id "
-                            "FROM agents WHERE room_id = ? AND id = ?",
-                            (room_id, mention["agent_id"]),
-                        ).fetchone()
-                        source = connection.execute(
-                            "SELECT id, role, author_name, content, status FROM messages "
-                            "WHERE room_id = ? AND id = ?",
-                            (room_id, mention["source_id"]),
-                        ).fetchone()
-                        if agent is None or source is None or source["status"] != "complete":
-                            self.send_event(
-                                {
-                                    "type": "notice",
-                                    "message": f"@{mention['agent_name']} could not be reached because the chat changed.",
-                                }
-                            )
-                            continue
-                        now = int(time.time())
-                        cursor = connection.execute(
-                            """INSERT INTO messages
-                               (room_id, agent_id, quote_message_id, role, author_name,
-                                content, status, created_at)
-                               VALUES (?, ?, ?, 'assistant', ?, '', 'pending', ?)""",
-                            (room_id, agent["id"], source["id"], agent["name"], now),
-                        )
-                        followup_task = {
-                            "assistant_id": cursor.lastrowid,
-                            "agent_id": agent["id"],
-                            "agent_name": agent["name"],
-                            "runtime": agent["runtime"],
-                            "model": agent["model"],
-                            "reasoning_effort": agent["reasoning_effort"],
-                            "sandbox": agent["sandbox"],
-                            "ask_for_approval": agent["ask_for_approval"],
-                            "thread_id": agent["codex_thread_id"],
-                            "pi_session_id": agent["pi_session_id"],
-                        }
-                        tasks.append(followup_task)
-                        connection.execute(
-                            "UPDATE agents SET updated_at = ? WHERE id = ?",
-                            (now, agent["id"]),
-                        )
-                        connection.execute(
-                            "UPDATE chatrooms SET updated_at = ? WHERE id = ?",
-                            (now, room_id),
-                        )
-                        current_agents = connection.execute(
-                            "SELECT id, name FROM agents WHERE room_id = ? ORDER BY name COLLATE NOCASE",
-                            (room_id,),
-                        ).fetchall()
-
-                    quote = {
-                        "id": source["id"],
-                        "role": source["role"],
-                        "authorName": source["author_name"],
-                        "content": source["content"],
-                    }
-                    self.send_event(
-                        {
-                            "type": "started",
-                            "assistantId": followup_task["assistant_id"],
-                            "agentId": followup_task["agent_id"],
-                            "agentName": followup_task["agent_name"],
-                            "quote": quote,
-                        }
-                    )
-                    triggering_message = clip_agent_source_message(
-                        source["content"]
-                    )
-                    followup_system_prompt = agent_prompt_header(
-                        followup_task["agent_id"],
-                        followup_task["agent_name"],
-                        current_agents,
-                    )
-                    agent_prompt = (
-                        f"Message from @{source['author_name']}: "
-                        f"{triggering_message}"
-                    )
-                    followup_count += 1
-                    try:
-                        run_target(
-                            followup_task,
-                            agent_prompt,
-                            system_prompt=followup_system_prompt,
-                        )
-                    except Exception as exc:
-                        LOGGER.error("agent_task_failed type=%s", type(exc).__name__)
-                        with database(self.settings.db_path) as connection:
-                            connection.execute(
-                                "UPDATE messages SET content = ?, status = 'error' "
-                                "WHERE id = ? AND status = 'pending'",
-                                (GENERIC_AGENT_ERROR, followup_task["assistant_id"]),
-                            )
-                        followup_task["reply"] = GENERIC_AGENT_ERROR
-                        followup_task["success"] = False
-                        self.send_event(
-                            {
-                                "type": "error",
-                                "assistantId": followup_task["assistant_id"],
-                                "message": GENERIC_AGENT_ERROR,
-                            }
-                        )
-                    if followup_task.get("success"):
-                        enqueue_agent_mentions(followup_task)
-                finally:
-                    release_reservation(followup_reservation)
-
-            if pending_mentions and max_agent_chat_turns == 0:
-                self.send_event(
-                    {
-                        "type": "notice",
-                        "message": "Agent follow-up replies are disabled in this chatroom.",
-                    }
+                connection.execute(
+                    "UPDATE chatrooms SET updated_at = ? WHERE id = ?", (now, room_id)
                 )
-            elif pending_mentions:
-                self.send_event(
-                    {
-                        "type": "notice",
-                        "message": f"Agent discussion stopped after {max_agent_chat_turns} replies for this user message.",
-                    }
-                )
-            if work_control.is_cancelled():
-                self.send_event({"type": "work_stopped", "workId": work_id})
+                user_row = connection.execute(
+                    MESSAGE_SELECT + " WHERE message.id = ?", (user_message_id,)
+                ).fetchone()
+            accepted = message_payload(user_row)
+            server.publish(room_id, {"type": "message", "message": accepted})
+            server.enqueue_all(items)
         finally:
-            for reservation in reservations:
-                release_reservation(reservation)
-            if tasks:
-                try:
-                    with database(self.settings.db_path) as connection:
-                        for task in tasks:
-                            if work_control is not None and work_control.is_cancelled():
-                                connection.execute(
-                                    "UPDATE messages SET content = CASE WHEN content = '' "
-                                    "THEN 'Stopped by you.' ELSE content END, status = 'stopped' "
-                                    "WHERE id = ? AND status = 'pending'",
-                                    (task["assistant_id"],),
-                                )
-                            else:
-                                connection.execute(
-                                    "UPDATE messages SET content = ?, status = 'error' "
-                                    "WHERE id = ? AND status = 'pending'",
-                                    (GENERIC_AGENT_ERROR, task["assistant_id"]),
-                                )
-                except sqlite3.Error:
-                    LOGGER.error("pending_message_cleanup_failed")
-            if work_control is not None:
-                server.unregister_work(room_id, work_id, work_control)
+            room_lock.release()
+        server.publish_activity(room_id)
+        self.send_json(202, {"messages": [accepted], "queued": len(items)})
+
+    def send_raw(self, data: bytes) -> bool:
+        try:
+            with self.event_write_lock:
+                self.wfile.write(data)
+                self.wfile.flush()
+            return True
+        except OSError:
+            return False
 
     def begin_event_stream(self) -> None:
         self.close_connection = True
@@ -2449,6 +2992,12 @@ class AgentWorkControl:
             self.processes.discard(process)
 
 
+def toml_basic_string(value: str) -> str:
+    # JSON string escapes are valid TOML basic-string escapes for this input:
+    # validation rejects surrogates and control characters other than \n and \t.
+    return json.dumps(value, ensure_ascii=False)
+
+
 def codex_environment() -> dict[str, str]:
     environment = os.environ.copy()
     for name in list(environment):
@@ -2476,7 +3025,8 @@ def run_agent_turn(
     server: ChatroomServer,
     agent_id: str,
     runtime: str,
-    system_prompt: str,
+    identity_header: str,
+    instructions: str,
     existing_codex_thread_id: str | None,
     existing_pi_session_id: str | None,
     model: str,
@@ -2488,17 +3038,21 @@ def run_agent_turn(
     on_delta: Any,
 ) -> tuple[str | None, str]:
     work_control.check_cancelled()
+    # The identity header lists the current room members, which can change
+    # between turns, so it is sent with every turn's prompt for both runtimes.
+    # Fixed per-agent instructions go through each runtime's own mechanism.
+    turn_prompt = f"{identity_header}\n\n{prompt}"
     if runtime == "codex":
-        codex_prompt = f"{system_prompt}\n\n{prompt}"
         return run_codex_turn(
             server=server,
             agent_id=agent_id,
             existing_thread_id=existing_codex_thread_id,
+            instructions=instructions,
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
             ask_for_approval=ask_for_approval,
-            prompt=codex_prompt,
+            prompt=turn_prompt,
             work_control=work_control,
             on_delta=on_delta,
         )
@@ -2507,10 +3061,10 @@ def run_agent_turn(
             server=server,
             agent_id=agent_id,
             existing_session_id=existing_pi_session_id,
-            system_prompt=system_prompt,
+            instructions=instructions,
             model=model,
             thinking_level=reasoning_effort,
-            prompt=prompt,
+            prompt=turn_prompt,
             work_control=work_control,
             on_delta=on_delta,
         )
@@ -2521,7 +3075,7 @@ def run_pi_turn(
     server: ChatroomServer,
     agent_id: str,
     existing_session_id: str | None,
-    system_prompt: str,
+    instructions: str,
     model: str,
     thinking_level: str,
     prompt: str,
@@ -2545,17 +3099,17 @@ def run_pi_turn(
         "--no-context-files",
         "--mode",
         "json",
-        "--model",
-        model,
+        *(["--model", model] if model else []),
         "--thinking",
         thinking_level,
         "--session-dir",
         str(session_dir),
         "--session-id",
         valid_session_id,
-        "--system-prompt",
-        system_prompt,
     ]
+    if instructions:
+        # Note: Pi treats a value that names an existing file as that file's contents.
+        argv.extend(["--append-system-prompt", instructions])
     process = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -2735,6 +3289,7 @@ def run_codex_turn(
     server: ChatroomServer,
     agent_id: str,
     existing_thread_id: str | None,
+    instructions: str,
     model: str,
     reasoning_effort: str,
     sandbox: str,
@@ -2756,11 +3311,14 @@ def run_codex_turn(
         "--json",
         "--cd",
         str(settings.workspace),
-        "--model",
-        model,
+        *(["--model", model] if model else []),
         "--config",
         f"model_reasoning_effort={reasoning_effort}",
     ]
+    if instructions:
+        # Codex stores this as a developer message when the session is created
+        # and ignores later values on resume; passing it every turn is harmless.
+        argv.extend(["--config", f"developer_instructions={toml_basic_string(instructions)}"])
     if existing_thread_id is None:
         argv.append("-")
     else:

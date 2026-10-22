@@ -45,7 +45,7 @@
             <button id="mobileMenuButton" class="icon-button mobile-menu" type="button" aria-label="Open chatroom list">☰</button>
             <div class="conversation-title-wrap">
               <h1 id="conversationTitle">Chatroom</h1>
-              <p class="conversation-subtitle">Shared room conversation</p>
+              <p id="conversationSubtitle" class="conversation-subtitle">Shared room conversation</p>
             </div>
           </header>
 
@@ -71,7 +71,7 @@
             </div>
             <div class="composer-box">
               <textarea id="messageInput" rows="1" maxlength="20000" placeholder="Type @ to choose agents" aria-label="Message chatroom agents"></textarea>
-              <button id="stopButton" class="stop-button" type="button" hidden disabled>Stop</button>
+              <button id="stopButton" class="stop-button" type="button" hidden>Stop all</button>
               <button id="sendButton" class="send-button" type="submit" aria-label="Send message">
                 <span aria-hidden="true">↑</span>
               </button>
@@ -84,8 +84,15 @@
 
     <dialog id="roomDialog" class="agent-dialog">
       <form id="roomForm">
-        <p class="eyebrow">Chatroom settings</p>
         <h2 id="roomDialogTitle">Create a chatroom</h2>
+        <div class="dialog-body">
+        <div id="roomTemplateField" class="room-setting-field room-template-field">
+          <label for="roomTemplateInput">Template</label>
+          <select id="roomTemplateInput" name="template">
+            <option value="" selected>Empty room</option>
+          </select>
+          <p id="roomTemplateHelp" class="room-setting-help">Start with no agents and add them yourself.</p>
+        </div>
         <label for="roomNameInput">Name</label>
         <input id="roomNameInput" name="name" type="text" maxlength="80" required autocomplete="off">
         <div class="room-setting-field">
@@ -98,8 +105,16 @@
           <input id="maxAgentChatTurnsInput" name="maxAgentChatTurns" type="number" min="0" step="1" value="8" required>
           <p class="room-setting-help">Set to 0 to disable agent follow-ups.</p>
         </div>
-        <p id="roomDialogError" class="form-error" role="status" aria-live="polite"></p>
+        <section id="roomAgentsField" class="room-agents-field" aria-labelledby="roomAgentsLabel">
+          <div class="room-agents-heading">
+            <span id="roomAgentsLabel" class="section-label">Agents</span>
+            <button id="roomAddAgentButton" class="small-action-button" type="button">+ Add agent</button>
+          </div>
+          <div id="roomAgentList" class="room-agent-list"></div>
+        </section>
+        </div>
         <div class="dialog-actions">
+          <p id="roomDialogError" class="form-error" role="status" aria-live="polite"></p>
           <button id="cancelRoomButton" class="quiet-button" type="button">Cancel</button>
           <button id="saveRoomButton" class="primary-button" type="submit">Create</button>
         </div>
@@ -108,8 +123,8 @@
 
     <dialog id="agentDialog" class="agent-dialog">
       <form id="agentForm">
-        <p class="eyebrow">Agent settings</p>
         <h2 id="agentDialogTitle">Add an agent</h2>
+        <div class="dialog-body">
         <label for="agentNameInput">Name</label>
         <input id="agentNameInput" name="name" type="text" maxlength="60" required autocomplete="off">
         <div class="room-setting-field">
@@ -122,7 +137,7 @@
         </div>
         <div class="room-setting-field">
           <label for="agentModelInput">Model</label>
-          <input id="agentModelInput" name="model" type="text" maxlength="100" value="gpt-6-luna" required autocomplete="off">
+          <input id="agentModelInput" name="model" type="text" maxlength="100" value="" placeholder="CLI default" autocomplete="off">
           <p id="agentModelHelp" class="room-setting-help"></p>
         </div>
         <div class="room-setting-field">
@@ -139,6 +154,7 @@
           </select>
           <p id="agentReasoningEffortHelp" class="room-setting-help"></p>
         </div>
+        <div class="setting-pair">
         <div id="agentSandboxField" class="room-setting-field" data-runtime="codex">
           <label for="agentSandboxInput">Sandbox</label>
           <select id="agentSandboxInput" name="sandbox">
@@ -156,8 +172,15 @@
           </select>
           <p id="agentApprovalHelp" class="room-setting-help"></p>
         </div>
-        <p id="agentDialogError" class="form-error" role="status" aria-live="polite"></p>
+        </div>
+        <div class="room-setting-field">
+          <label for="agentInstructionsInput">Instructions <span id="agentInstructionsParam" class="setting-param"></span></label>
+          <textarea id="agentInstructionsInput" name="instructions" rows="5" maxlength="8000" aria-describedby="agentInstructionsHelp"></textarea>
+          <p id="agentInstructionsHelp" class="room-setting-help"></p>
+        </div>
+        </div>
         <div class="dialog-actions">
+          <p id="agentDialogError" class="form-error" role="status" aria-live="polite"></p>
           <button id="cancelAgentButton" class="quiet-button" type="button">Cancel</button>
           <button id="saveAgentButton" class="primary-button" type="submit">Add agent</button>
         </div>

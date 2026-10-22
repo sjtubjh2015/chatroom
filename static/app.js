@@ -9,20 +9,25 @@ const state = {
   activeRoomId: null,
   activeRoom: null,
   agents: [],
-  busy: false,
-  activeWorkId: null,
-  activeWorkRoomId: null,
+  sending: false,
+  activeCount: 0,
+  queuedCount: 0,
   stopRequested: false,
-  messageSyncTimer: null,
-  messageSyncRoomId: null,
-  messageSyncLastId: 0,
+  eventSource: null,
+  eventReconnectTimer: null,
+  snapshotLoaded: false,
+  pendingScrollTop: null,
+  liveEntries: new Map(),
   historyBefore: null,
   hasMore: false,
   roomDialogMode: "create",
   dialogRoomId: null,
   deletingRoomIds: new Set(),
+  roomTemplates: null,
   agentDialogMode: "create",
   dialogAgentId: null,
+  dialogAgentRuntime: null,
+  dialogAgentInstructions: "",
   mentionStart: null,
 };
 
@@ -38,6 +43,7 @@ const ui = {
   welcomeView: document.getElementById("welcomeView"),
   conversationView: document.getElementById("conversationView"),
   conversationTitle: document.getElementById("conversationTitle"),
+  conversationSubtitle: document.getElementById("conversationSubtitle"),
   mobileMenuButton: document.getElementById("mobileMenuButton"),
   agentList: document.getElementById("agentList"),
   newAgentButton: document.getElementById("newAgentButton"),
@@ -58,6 +64,12 @@ const ui = {
   roomForm: document.getElementById("roomForm"),
   roomDialogTitle: document.getElementById("roomDialogTitle"),
   roomNameInput: document.getElementById("roomNameInput"),
+  roomTemplateField: document.getElementById("roomTemplateField"),
+  roomTemplateInput: document.getElementById("roomTemplateInput"),
+  roomTemplateHelp: document.getElementById("roomTemplateHelp"),
+  roomAgentsField: document.getElementById("roomAgentsField"),
+  roomAgentList: document.getElementById("roomAgentList"),
+  roomAddAgentButton: document.getElementById("roomAddAgentButton"),
   maxAgentFanoutInput: document.getElementById("maxAgentFanoutInput"),
   maxAgentChatTurnsInput: document.getElementById("maxAgentChatTurnsInput"),
   roomDialogError: document.getElementById("roomDialogError"),
@@ -79,6 +91,9 @@ const ui = {
   agentApprovalField: document.getElementById("agentApprovalField"),
   agentApprovalInput: document.getElementById("agentApprovalInput"),
   agentApprovalHelp: document.getElementById("agentApprovalHelp"),
+  agentInstructionsInput: document.getElementById("agentInstructionsInput"),
+  agentInstructionsParam: document.getElementById("agentInstructionsParam"),
+  agentInstructionsHelp: document.getElementById("agentInstructionsHelp"),
   agentDialogError: document.getElementById("agentDialogError"),
   saveAgentButton: document.getElementById("saveAgentButton"),
   cancelAgentButton: document.getElementById("cancelAgentButton"),
@@ -111,14 +126,6 @@ async function request(path, options) {
   return data;
 }
 
-function createWorkId() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
 function getSavedActiveRoomId(rooms) {
   try {
     const savedId = window.localStorage.getItem(ACTIVE_ROOM_STORAGE_KEY);
@@ -134,6 +141,49 @@ function saveActiveRoomId(roomId) {
     window.localStorage.setItem(ACTIVE_ROOM_STORAGE_KEY, roomId);
   } catch (error) {
     console.warn("Could not save the selected chatroom.");
+  }
+}
+
+// Room pages live at /rooms/<name>; room names are unique (case-insensitive).
+function roomPath(room) {
+  return "/rooms/" + encodeURIComponent(room.name);
+}
+
+function roomNameKey(name) {
+  return name.toLowerCase();
+}
+
+function requestedRoomName() {
+  const prefix = "/rooms/";
+  const path = window.location.pathname;
+  if (!path.startsWith(prefix) || path.length === prefix.length) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(path.slice(prefix.length));
+  } catch (_error) {
+    return null;
+  }
+}
+
+function findRoomByName(name) {
+  const key = roomNameKey(name);
+  return state.rooms.find((room) => roomNameKey(room.name) === key) || null;
+}
+
+function syncRoomUrl(mode) {
+  if (mode === "none") {
+    return;
+  }
+  const room = state.rooms.find((item) => item.id === state.activeRoomId) || state.activeRoom;
+  const target = room && state.activeRoomId ? roomPath(room) : "/";
+  if (window.location.pathname === target) {
+    return;
+  }
+  if (mode === "push") {
+    window.history.pushState(null, "", target);
+  } else {
+    window.history.replaceState(null, "", target);
   }
 }
 
@@ -169,10 +219,29 @@ async function refreshRooms() {
   }
   if (state.activeRoomId) {
     showConversationHeader();
+    syncRoomUrl("replace");
   } else if (state.rooms.length > 0) {
-    await selectRoom(getSavedActiveRoomId(state.rooms) || state.rooms[0].id);
+    const requestedName = requestedRoomName();
+    const requestedRoom = requestedName === null ? null : findRoomByName(requestedName);
+    if (requestedName !== null && !requestedRoom) {
+      ui.appError.textContent = "Chatroom “" + requestedName + "” was not found.";
+      ui.appError.hidden = false;
+    }
+    const roomId =
+      (requestedRoom && requestedRoom.id) || getSavedActiveRoomId(state.rooms) || state.rooms[0].id;
+    await selectRoom(roomId, { history: "replace" });
   } else {
     showWelcome();
+  }
+}
+
+async function openRoomFromLocation() {
+  const name = requestedRoomName();
+  const room = name === null ? null : findRoomByName(name);
+  if (room && room.id !== state.activeRoomId) {
+    await selectRoom(room.id, { history: "none" });
+  } else if (!room) {
+    syncRoomUrl("replace");
   }
 }
 
@@ -229,16 +298,17 @@ function renderAgents() {
     const member = document.createElement("div");
     member.className = "agent-member";
     member.dataset.agentId = agent.id;
-    const status = document.createElement("span");
-    status.className = agent.hasSession ? "agent-status has-session" : "agent-status";
-    status.setAttribute("aria-hidden", "true");
+    const status = createAvatar(agent.name, agent.id);
+    status.classList.add("member-avatar");
+    status.classList.toggle("has-session", Boolean(agent.hasSession));
+    status.title = agent.hasSession ? "Has a saved session" : "No session yet";
     const name = document.createElement("span");
     name.className = "member-name";
     name.textContent = agent.name;
     const runtime = document.createElement("span");
     runtime.className = "member-runtime";
     runtime.textContent = agent.runtime === "pi" ? "Pi" : "Codex";
-    runtime.title = agent.model;
+    runtime.title = agent.model || "CLI default model";
     const renameButton = document.createElement("button");
     renameButton.className = "member-action";
     renameButton.type = "button";
@@ -259,7 +329,10 @@ function renderAgents() {
 }
 
 function showWelcome() {
+  closeRoomEvents();
+  clearLiveEntries();
   state.activeRoomId = null;
+  syncRoomUrl("replace");
   state.activeRoom = null;
   state.agents = [];
   ui.welcomeView.hidden = false;
@@ -284,13 +357,17 @@ function showConversationHeader() {
   ui.welcomeView.hidden = true;
   ui.conversationView.hidden = false;
   ui.conversationTitle.textContent = state.activeRoom.name;
+  ui.conversationSubtitle.textContent =
+    state.agents.length === 0
+      ? "No agents yet"
+      : state.agents.length + (state.agents.length === 1 ? " agent" : " agents");
   renderRooms();
   renderAgents();
   updateComposerAvailability();
 }
 
 async function selectRoom(roomId, options) {
-  stopPendingMessageSync();
+  closeRoomEvents();
   const preserveScrollTop =
     options && Number.isFinite(options.preserveScrollTop) ? options.preserveScrollTop : null;
   if (state.activeRoomId && state.activeRoomId !== roomId) {
@@ -304,7 +381,11 @@ async function selectRoom(roomId, options) {
   state.activeRoomId = roomId;
   saveActiveRoomId(roomId);
   state.activeRoom = state.rooms.find((item) => item.id === roomId) || null;
+  syncRoomUrl((options && options.history) || "push");
   state.agents = [];
+  state.activeCount = 0;
+  state.queuedCount = 0;
+  state.stopRequested = false;
   state.pendingQuote = state.quoteDrafts.get(roomId) || null;
   ui.messageInput.value = state.drafts.get(roomId) || "";
   renderQuoteDraft();
@@ -312,6 +393,9 @@ async function selectRoom(roomId, options) {
   hideMentionMenu();
   state.historyBefore = null;
   state.hasMore = false;
+  state.snapshotLoaded = false;
+  state.pendingScrollTop = preserveScrollTop;
+  clearLiveEntries();
   ui.streamError.textContent = "";
   ui.streamError.classList.remove("stream-stopped");
   ui.messages.replaceChildren();
@@ -319,41 +403,9 @@ async function selectRoom(roomId, options) {
   ui.sidebar.classList.remove("sidebar-open");
   renderRooms();
   showConversationHeader();
+  openRoomEvents(roomId);
   try {
-    const [roomResult, history] = await Promise.all([
-      request("/api/rooms/" + encodeURIComponent(roomId)),
-      request("/api/rooms/" + encodeURIComponent(roomId) + "/messages?limit=30"),
-    ]);
-    if (state.activeRoomId !== roomId) {
-      return;
-    }
-    state.activeRoom = roomResult.room;
-    state.agents = roomResult.agents;
-    state.hasMore = history.hasMore;
-    state.historyBefore = history.nextBefore;
-    state.messageSyncLastId = history.messages.reduce(
-      (latest, message) => Math.max(latest, Number(message.id) || 0),
-      0,
-    );
-    setActiveWorkForRoom(roomId, history.activeWorkIds);
-    showConversationHeader();
-    for (const message of history.messages) {
-      ui.messages.append(createMessageCard(message));
-    }
-    ui.loadOlderButton.hidden = !state.hasMore;
-    if (preserveScrollTop === null) {
-      scrollToLatest();
-    } else {
-      ui.messages.scrollTop = preserveScrollTop;
-    }
-    updateComposerAvailability();
-    if (
-      !state.busy &&
-      (history.messages.some((message) => message.status === "pending") ||
-        (Array.isArray(history.activeWorkIds) && history.activeWorkIds.length > 0))
-    ) {
-      startPendingMessageSync(roomId);
-    }
+    await loadRoomDetails(roomId);
   } catch (error) {
     if (state.activeRoomId === roomId) {
       ui.streamError.textContent = error.message;
@@ -361,48 +413,300 @@ async function selectRoom(roomId, options) {
   }
 }
 
+async function loadRoomDetails(roomId) {
+  const roomResult = await request("/api/rooms/" + encodeURIComponent(roomId));
+  if (state.activeRoomId !== roomId) {
+    return;
+  }
+  state.activeRoom = roomResult.room;
+  state.agents = roomResult.agents;
+  showConversationHeader();
+  recolorMessageCards();
+}
+
+// ---- room event stream ----
+
+function openRoomEvents(roomId) {
+  closeRoomEvents();
+  const source = new EventSource("/api/rooms/" + encodeURIComponent(roomId) + "/events");
+  state.eventSource = source;
+  source.onmessage = (event) => {
+    if (state.eventSource !== source || state.activeRoomId !== roomId) {
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch (_error) {
+      return;
+    }
+    handleRoomEvent(roomId, data);
+  };
+  source.onerror = () => {
+    if (state.eventSource !== source) {
+      return;
+    }
+    if (source.readyState === EventSource.CLOSED) {
+      // Closed streams are not retried by the browser; reopen after a short delay.
+      state.eventSource = null;
+      scheduleRoomEventsReconnect(roomId, 2000);
+    }
+  };
+}
+
+function scheduleRoomEventsReconnect(roomId, delay) {
+  if (state.eventReconnectTimer !== null) {
+    window.clearTimeout(state.eventReconnectTimer);
+  }
+  state.eventReconnectTimer = window.setTimeout(() => {
+    state.eventReconnectTimer = null;
+    if (state.activeRoomId === roomId && !state.eventSource) {
+      openRoomEvents(roomId);
+    }
+  }, delay);
+}
+
+function closeRoomEvents() {
+  if (state.eventReconnectTimer !== null) {
+    window.clearTimeout(state.eventReconnectTimer);
+    state.eventReconnectTimer = null;
+  }
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+}
+
+function resyncRoomEvents(roomId) {
+  closeRoomEvents();
+  if (state.activeRoomId === roomId) {
+    openRoomEvents(roomId);
+  }
+}
+
+function handleRoomEvent(roomId, data) {
+  switch (data.type) {
+    case "snapshot":
+      applySnapshot(data);
+      break;
+    case "message":
+      if (data.message) {
+        upsertMessage(data.message, true);
+      }
+      break;
+    case "delta":
+      applyDelta(roomId, data);
+      break;
+    case "activity":
+      setActiveCount(data.activeCount, data.queuedCount);
+      break;
+    case "notice":
+      if (typeof data.message === "string") {
+        ui.streamError.classList.remove("stream-stopped");
+        ui.streamError.textContent = data.message;
+      }
+      break;
+    case "room_changed":
+      loadRoomDetails(roomId).catch(() => {});
+      refreshRooms().catch(() => {});
+      break;
+    case "room_deleted":
+      closeRoomEvents();
+      refreshRooms().catch(() => {});
+      break;
+    case "resync":
+      resyncRoomEvents(roomId);
+      break;
+    default:
+      break;
+  }
+}
+
+function applySnapshot(data) {
+  const followLatest = !state.snapshotLoaded || isMessagesNearBottom();
+  for (const message of data.messages || []) {
+    upsertMessage(message, true, { skipScroll: true });
+  }
+  if (!state.snapshotLoaded) {
+    state.snapshotLoaded = true;
+    state.hasMore = Boolean(data.hasMore);
+    state.historyBefore = data.nextBefore;
+    ui.loadOlderButton.hidden = !state.hasMore;
+    if (state.pendingScrollTop !== null) {
+      ui.messages.scrollTop = state.pendingScrollTop;
+      state.pendingScrollTop = null;
+    } else {
+      scrollToLatest();
+    }
+  } else if (followLatest) {
+    scrollToLatest();
+  }
+  setActiveCount(data.activeCount, data.queuedCount);
+}
+
+function setActiveCount(value, queued) {
+  const count = Number.isSafeInteger(value) && value > 0 ? value : 0;
+  state.activeCount = count;
+  state.queuedCount = Number.isSafeInteger(queued) && queued > 0 ? Math.min(queued, count) : 0;
+  if (count === 0) {
+    state.stopRequested = false;
+  }
+  updateComposerAvailability();
+}
+
+const STATUS_RANK = { pending: 1, complete: 2, error: 2, stopped: 2 };
+
+function findMessageCard(messageId) {
+  return ui.messages.querySelector('.message-card[data-message-id="' + String(Number(messageId)) + '"]');
+}
+
+function upsertMessage(message, fromStream, options) {
+  const settings = options || {};
+  const messageId = Number(message.id);
+  if (!Number.isSafeInteger(messageId) || messageId < 1) {
+    return;
+  }
+  const status = message.status || "complete";
+  const existing = findMessageCard(messageId);
+  if (existing) {
+    const currentRank = STATUS_RANK[existing.dataset.status] ?? 2;
+    const nextRank = STATUS_RANK[status] ?? 2;
+    // The POST response can arrive after stream updates; never regress a card.
+    if (nextRank < currentRank || (!fromStream && nextRank === currentRank)) {
+      return;
+    }
+    const entry = state.liveEntries.get(messageId);
+    if (entry) {
+      cancelLiveFrame(entry);
+    }
+    updateMessageCard(existing, message);
+    trackLiveEntry(existing, message);
+    return;
+  }
+  const firstCard = ui.messages.querySelector(".message-card");
+  if (state.hasMore && firstCard && messageId < Number(firstCard.dataset.messageId)) {
+    return;
+  }
+  const followLatest = isMessagesNearBottom();
+  const card = createMessageCard(message);
+  insertMessageCardInOrder(card);
+  trackLiveEntry(card, message);
+  if (!settings.skipScroll && followLatest) {
+    scrollToLatest();
+  }
+}
+
+// Well-separated hues; room members take them in join order so colors don't collide.
+const AGENT_HUES = [217, 152, 28, 280, 350, 190, 48, 320, 100, 250];
+
+function agentHue(agentId) {
+  const index = state.agents.findIndex((agent) => agent.id === agentId);
+  if (index >= 0) {
+    return AGENT_HUES[index % AGENT_HUES.length];
+  }
+  let hash = 0;
+  for (const char of String(agentId || "")) {
+    hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  }
+  return AGENT_HUES[hash % AGENT_HUES.length];
+}
+
+function recolorMessageCards() {
+  for (const card of ui.messages.querySelectorAll(".message-card[data-agent-id]")) {
+    const hue = String(agentHue(card.dataset.agentId));
+    card.style.setProperty("--agent-hue", hue);
+    const avatar = card.querySelector(".agent-avatar");
+    if (avatar) {
+      avatar.style.setProperty("--agent-hue", hue);
+    }
+  }
+}
+
+function createAvatar(name, agentId) {
+  const avatar = document.createElement("span");
+  avatar.className = "agent-avatar";
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.style.setProperty("--agent-hue", String(agentHue(agentId)));
+  avatar.textContent = (Array.from((name || "?").trim())[0] || "?").toUpperCase();
+  return avatar;
+}
+
 function createMessageCard(message) {
   const card = document.createElement("article");
   card.className = "message-card " + (message.role === "user" ? "from-user" : "from-agent");
-  if (message.quote) {
-    card.classList.add("has-quote");
-  }
   if (message.id !== undefined) {
     card.dataset.messageId = String(message.id);
   }
-  card.dataset.status = message.status || "complete";
-  if (message.status === "error") {
-    card.classList.add("message-failed");
-  }
   if (message.agentId) {
     card.dataset.agentId = message.agentId;
+    card.style.setProperty("--agent-hue", String(agentHue(message.agentId)));
   }
   const label = document.createElement("div");
   label.className = "message-label";
-  label.textContent = message.authorName || (message.role === "user" ? "You" : "Agent");
-  card.append(label);
-  if (message.quote) {
-    card.append(createQuotedMessage(message.quote));
+  const authorName = message.authorName || (message.role === "user" ? "You" : "Agent");
+  if (message.role !== "user") {
+    label.append(createAvatar(authorName, message.agentId));
   }
+  const author = document.createElement("span");
+  author.className = "message-author";
+  author.textContent = authorName;
+  label.append(author);
+  card.append(label);
   const bubble = document.createElement("div");
   bubble.className = "message-bubble";
-  bubble.textContent = message.content || (message.status === "pending" ? "Thinking…" : "");
   card.append(bubble);
-  if (message.status === "stopped") {
-    addStoppedMessageNote(card);
-  }
-  if (message.status === "complete") {
-    addQuoteControl(card);
-  }
+  updateMessageCard(card, message);
   return card;
+}
+
+function placeholderText(status) {
+  if (status === "pending") {
+    return "Thinking…";
+  }
+  return "";
+}
+
+function updateMessageCard(card, message) {
+  const status = message.status || "complete";
+  card.dataset.status = status;
+  card.classList.toggle("has-quote", Boolean(message.quote));
+  const existingQuote = card.querySelector(":scope > .quoted-message");
+  if (message.quote && !existingQuote) {
+    card.querySelector(".message-label").after(createQuotedMessage(message.quote));
+  } else if (!message.quote && existingQuote) {
+    existingQuote.remove();
+  }
+  const bubble = card.querySelector(".message-bubble");
+  const content = message.content || placeholderText(status);
+  if (bubble.textContent !== content) {
+    bubble.textContent = content;
+  }
+  card.classList.toggle("message-failed", status === "error");
+  card.classList.toggle("message-stopped", status === "stopped");
+  const actions = card.querySelector(".message-actions");
+  if (actions) {
+    actions.remove();
+  }
+  const note = card.querySelector(".message-stopped-note");
+  if (note) {
+    note.remove();
+  }
+  if (status === "stopped") {
+    addStoppedMessageNote(card);
+  } else if (status === "complete") {
+    addMessageAction(card, "quote-message", "Quote");
+  }
 }
 
 function createQuotedMessage(quote) {
   const reference = document.createElement("blockquote");
   reference.className = "quoted-message";
+  reference.tabIndex = 0;
+  reference.title = "Show full quoted message";
+  reference.setAttribute("aria-expanded", "false");
   const author = document.createElement("div");
   author.className = "quoted-message-author";
-  author.textContent = quote.authorName || "Earlier message";
+  author.textContent = "↩ " + (quote.authorName || "Earlier message");
   const content = document.createElement("div");
   content.className = "quoted-message-content";
   content.textContent = quote.content || "";
@@ -410,8 +714,8 @@ function createQuotedMessage(quote) {
   return reference;
 }
 
-function addQuoteControl(card) {
-  if (card.querySelector(".quote-message-button") || !card.dataset.messageId) {
+function addMessageAction(card, action, text) {
+  if (!card.dataset.messageId) {
     return;
   }
   const actions = document.createElement("div");
@@ -419,92 +723,17 @@ function addQuoteControl(card) {
   const button = document.createElement("button");
   button.className = "quote-message-button";
   button.type = "button";
-  button.dataset.action = "quote-message";
-  button.disabled = state.busy;
-  button.textContent = "Quote";
+  button.dataset.action = action;
+  button.textContent = text;
   actions.append(button);
   card.append(actions);
 }
 
 function addStoppedMessageNote(card) {
-  if (card.querySelector(".message-stopped-note")) {
-    return;
-  }
   const note = document.createElement("p");
   note.className = "message-stopped-note";
   note.textContent = "Stopped";
-  card.classList.remove("message-failed");
-  card.classList.add("message-stopped");
-  card.dataset.status = "stopped";
   card.append(note);
-}
-
-function setActiveWorkForRoom(roomId, activeWorkIds) {
-  const workIds = Array.isArray(activeWorkIds)
-    ? activeWorkIds.filter((workId) => typeof workId === "string")
-    : [];
-  if (
-    state.activeWorkRoomId === roomId &&
-    state.activeWorkId &&
-    workIds.includes(state.activeWorkId)
-  ) {
-    return;
-  }
-  if (workIds.length > 0) {
-    state.activeWorkId = workIds[0];
-    state.activeWorkRoomId = roomId;
-    state.stopRequested = false;
-  } else if (state.activeWorkRoomId === roomId && !state.busy) {
-    state.activeWorkId = null;
-    state.activeWorkRoomId = null;
-    state.stopRequested = false;
-  }
-}
-
-function stopPendingMessageSync() {
-  if (state.messageSyncTimer !== null) {
-    window.clearTimeout(state.messageSyncTimer);
-  }
-  state.messageSyncTimer = null;
-  state.messageSyncRoomId = null;
-  state.messageSyncLastId = 0;
-}
-
-function schedulePendingMessageSync(roomId, delay) {
-  if (state.messageSyncRoomId !== roomId || state.messageSyncTimer !== null) {
-    return;
-  }
-  state.messageSyncTimer = window.setTimeout(() => {
-    state.messageSyncTimer = null;
-    syncPendingMessages(roomId);
-  }, delay);
-}
-
-function startPendingMessageSync(roomId) {
-  stopPendingMessageSync();
-  state.messageSyncRoomId = roomId;
-  syncPendingMessages(roomId);
-}
-
-function updateMessageCardFromHistory(card, message) {
-  const status = message.status || "complete";
-  const bubble = card.querySelector(".message-bubble");
-  const content = message.content || (status === "pending" ? "Thinking…" : "");
-  if (bubble && bubble.textContent !== content) {
-    bubble.textContent = content;
-  }
-  card.dataset.status = status;
-  card.classList.toggle("message-failed", status === "error");
-  if (status === "stopped") {
-    addStoppedMessageNote(card);
-  } else if (status === "complete") {
-    card.classList.remove("message-stopped");
-    const stoppedNote = card.querySelector(".message-stopped-note");
-    if (stoppedNote) {
-      stoppedNote.remove();
-    }
-    addQuoteControl(card);
-  }
 }
 
 function insertMessageCardInOrder(card) {
@@ -519,65 +748,80 @@ function insertMessageCardInOrder(card) {
   }
 }
 
-async function syncPendingMessages(roomId) {
-  if (state.messageSyncRoomId !== roomId) {
+// ---- live reply streaming ----
+
+function clearLiveEntries() {
+  for (const entry of state.liveEntries.values()) {
+    cancelLiveFrame(entry);
+  }
+  state.liveEntries.clear();
+}
+
+function cancelLiveFrame(entry) {
+  if (entry.frameId !== null) {
+    cancelAnimationFrame(entry.frameId);
+    entry.frameId = null;
+  }
+  entry.pendingChunks.length = 0;
+}
+
+function trackLiveEntry(card, message) {
+  const messageId = Number(message.id);
+  if (message.status !== "pending") {
+    const entry = state.liveEntries.get(messageId);
+    if (entry) {
+      cancelLiveFrame(entry);
+      state.liveEntries.delete(messageId);
+    }
     return;
   }
-  if (state.activeRoomId !== roomId || state.busy) {
-    stopPendingMessageSync();
+  // JS string length is UTF-16, matching the server's delta offsets.
+  state.liveEntries.set(messageId, {
+    card,
+    bubble: card.querySelector(".message-bubble"),
+    length: (message.content || "").length,
+    pendingChunks: [],
+    frameId: null,
+  });
+}
+
+function applyDelta(roomId, data) {
+  const messageId = Number(data.id);
+  const entry = state.liveEntries.get(messageId);
+  if (!entry || typeof data.text !== "string" || !Number.isSafeInteger(data.offset)) {
     return;
   }
-  try {
-    const result = await request(
-      "/api/rooms/" + encodeURIComponent(roomId) + "/messages?limit=30",
-    );
-    if (
-      state.messageSyncRoomId !== roomId ||
-      state.activeRoomId !== roomId ||
-      state.busy
-    ) {
-      return;
-    }
-    setActiveWorkForRoom(roomId, result.activeWorkIds);
-    const followLatest = isMessagesNearBottom();
-    const cardsById = new Map(
-      [...ui.messages.querySelectorAll(".message-card")].map((card) => [
-        card.dataset.messageId,
-        card,
-      ]),
-    );
-    for (const message of result.messages) {
-      const messageId = String(message.id);
-      const existingCard = cardsById.get(messageId);
-      if (existingCard) {
-        updateMessageCardFromHistory(existingCard, message);
-      } else if (Number(message.id) > state.messageSyncLastId) {
-        const card = createMessageCard(message);
-        insertMessageCardInOrder(card);
-        cardsById.set(messageId, card);
-      }
-      state.messageSyncLastId = Math.max(
-        state.messageSyncLastId,
-        Number(message.id) || 0,
-      );
-    }
-    if (followLatest) {
-      scrollToLatest();
-    }
-    updateComposerAvailability();
-    const hasPendingMessages = result.messages.some(
-      (message) => message.status === "pending",
-    );
-    const hasActiveWork =
-      Array.isArray(result.activeWorkIds) && result.activeWorkIds.length > 0;
-    if (hasPendingMessages || hasActiveWork) {
-      schedulePendingMessageSync(roomId, 800);
-    } else {
-      stopPendingMessageSync();
-      updateComposerAvailability();
-    }
-  } catch (error) {
-    schedulePendingMessageSync(roomId, 1500);
+  if (data.offset > entry.length) {
+    resyncRoomEvents(roomId);
+    return;
+  }
+  const text = data.text.slice(entry.length - data.offset);
+  if (!text) {
+    return;
+  }
+  entry.length += text.length;
+  entry.pendingChunks.push(text);
+  if (entry.frameId === null) {
+    entry.frameId = requestAnimationFrame(() => {
+      entry.frameId = null;
+      flushLiveEntry(entry);
+    });
+  }
+}
+
+function flushLiveEntry(entry) {
+  const text = entry.pendingChunks.join("");
+  entry.pendingChunks.length = 0;
+  if (!text || !entry.card.isConnected) {
+    return;
+  }
+  const followLatest = isMessagesNearBottom();
+  if (entry.card.dataset.status === "pending" && entry.bubble.textContent === placeholderText("pending")) {
+    entry.bubble.textContent = "";
+  }
+  entry.bubble.append(document.createTextNode(text));
+  if (followLatest) {
+    scrollToLatest();
   }
 }
 
@@ -592,7 +836,7 @@ function renderQuoteDraft() {
   }
   ui.quoteDraftAuthor.textContent = quote.authorName || "Earlier message";
   ui.quoteDraftText.textContent = quote.content || "";
-  ui.clearQuoteButton.disabled = state.busy;
+  ui.clearQuoteButton.disabled = false;
 }
 
 function selectMessageQuote(card) {
@@ -623,39 +867,6 @@ function isMessagesNearBottom() {
   return ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight <= 48;
 }
 
-function flushAssistantOutput(entry) {
-  if (entry.frameId !== null) {
-    cancelAnimationFrame(entry.frameId);
-    entry.frameId = null;
-  }
-  const text = entry.pendingChunks.join("");
-  entry.pendingChunks.length = 0;
-  if (!text || !entry.bubble.isConnected) {
-    return;
-  }
-  const shouldFollowLatest = isMessagesNearBottom();
-  if (!entry.textNode) {
-    entry.bubble.replaceChildren();
-    entry.textNode = document.createTextNode("");
-    entry.bubble.append(entry.textNode);
-  }
-  entry.textNode.appendData(text);
-  if (shouldFollowLatest) {
-    scrollToLatest();
-  }
-}
-
-function queueAssistantOutput(entry, text) {
-  entry.pendingChunks.push(text);
-  if (entry.frameId !== null) {
-    return;
-  }
-  entry.frameId = requestAnimationFrame(() => {
-    entry.frameId = null;
-    flushAssistantOutput(entry);
-  });
-}
-
 async function loadOlderMessages() {
   if (!state.hasMore || !state.historyBefore || !state.activeRoomId) {
     return;
@@ -673,13 +884,213 @@ async function loadOlderMessages() {
   }
   const olderCards = document.createDocumentFragment();
   for (const message of result.messages) {
-    olderCards.append(createMessageCard(message));
+    if (findMessageCard(message.id)) {
+      continue;
+    }
+    const card = createMessageCard(message);
+    trackLiveEntry(card, message);
+    olderCards.append(card);
   }
   ui.messages.prepend(olderCards);
   state.historyBefore = result.nextBefore;
   state.hasMore = result.hasMore;
   ui.loadOlderButton.hidden = !state.hasMore;
   ui.messages.scrollTop = ui.messages.scrollHeight - previousHeight;
+}
+
+async function loadRoomTemplates() {
+  if (state.roomTemplates) {
+    return;
+  }
+  const result = await request("/api/room-templates");
+  state.roomTemplates = result.templates || [];
+  for (const template of state.roomTemplates) {
+    const option = document.createElement("option");
+    option.value = template.id;
+    option.textContent = template.label;
+    ui.roomTemplateInput.append(option);
+  }
+}
+
+function selectedRoomTemplate() {
+  return (state.roomTemplates || []).find((item) => item.id === ui.roomTemplateInput.value) || null;
+}
+
+const DEFAULT_ROOM_AGENT = {
+  name: "",
+  runtime: "codex",
+  model: "",
+  reasoningEffort: "medium",
+  sandbox: "read-only",
+  askForApproval: "never",
+  instructions: "",
+};
+
+function updateRoomTemplateFields() {
+  const template = selectedRoomTemplate();
+  if (!template) {
+    ui.roomTemplateHelp.textContent = "Start with no agents, or add some below.";
+    ui.maxAgentFanoutInput.value = 4;
+    ui.maxAgentChatTurnsInput.value = 8;
+    renderRoomAgentRows([]);
+    return;
+  }
+  ui.roomTemplateHelp.textContent = template.description + " All values below are editable defaults.";
+  ui.maxAgentFanoutInput.value = template.maxAgentFanout;
+  ui.maxAgentChatTurnsInput.value = template.maxAgentChatTurns;
+  const previousLabels = (state.roomTemplates || []).map((item) => item.label);
+  if (!ui.roomNameInput.value.trim() || previousLabels.includes(ui.roomNameInput.value)) {
+    ui.roomNameInput.value = template.label;
+  }
+  renderRoomAgentRows(template.agents);
+}
+
+let roomAgentRowCounter = 0;
+
+function cloneSelect(source, value) {
+  const select = source.cloneNode(true);
+  select.removeAttribute("id");
+  select.removeAttribute("name");
+  select.value = value;
+  return select;
+}
+
+function addField(container, labelText, control, helpText) {
+  const field = document.createElement("div");
+  field.className = "room-setting-field";
+  const id = "roomAgentField" + ++roomAgentRowCounter;
+  control.id = id;
+  const label = document.createElement("label");
+  label.htmlFor = id;
+  label.textContent = labelText;
+  field.append(label, control);
+  if (helpText !== undefined) {
+    const help = document.createElement("p");
+    help.className = "room-setting-help";
+    help.textContent = helpText;
+    field.append(help);
+  }
+  container.append(field);
+  return field;
+}
+
+function createRoomAgentRow(settings, startOpen) {
+  const agent = { ...DEFAULT_ROOM_AGENT, ...settings };
+  const row = document.createElement("details");
+  row.className = "room-agent-row";
+  row.open = Boolean(startOpen);
+
+  const summary = document.createElement("summary");
+  const summaryName = document.createElement("span");
+  summaryName.className = "room-agent-summary-name";
+  const summaryMeta = document.createElement("span");
+  summaryMeta.className = "room-agent-summary-meta";
+  const removeButton = document.createElement("button");
+  removeButton.type = "button";
+  removeButton.className = "member-action delete-action";
+  removeButton.textContent = "×";
+  summary.append(summaryName, summaryMeta, removeButton);
+
+  const body = document.createElement("div");
+  body.className = "room-agent-body";
+  const name = document.createElement("input");
+  name.type = "text";
+  name.maxLength = 60;
+  name.required = true;
+  name.autocomplete = "off";
+  name.value = agent.name;
+  addField(body, "Name", name);
+  const runtime = cloneSelect(ui.agentRuntimeInput, agent.runtime);
+  addField(body, "Runtime", runtime);
+  const model = document.createElement("input");
+  model.type = "text";
+  model.maxLength = 100;
+  model.placeholder = "CLI default";
+  model.autocomplete = "off";
+  model.value = agent.model;
+  addField(body, "Model", model);
+  const effort = cloneSelect(ui.agentReasoningEffortInput, agent.reasoningEffort);
+  addField(body, "Reasoning effort", effort);
+  const pair = document.createElement("div");
+  pair.className = "setting-pair";
+  const sandbox = cloneSelect(ui.agentSandboxInput, agent.sandbox);
+  const sandboxField = addField(pair, "Sandbox", sandbox);
+  const approval = cloneSelect(ui.agentApprovalInput, agent.askForApproval);
+  const approvalField = addField(pair, "Ask for approval", approval);
+  body.append(pair);
+  const instructions = document.createElement("textarea");
+  instructions.rows = 6;
+  instructions.maxLength = 8000;
+  instructions.value = agent.instructions;
+  const instructionsField = addField(body, "Instructions", instructions, "");
+  const param = document.createElement("span");
+  param.className = "setting-param";
+  instructionsField.querySelector("label").append(" ", param);
+  const instructionsHelp = instructionsField.querySelector(".room-setting-help");
+
+  row.append(summary, body);
+  row.roomAgent = { name, runtime, model, effort, sandbox, approval, instructions };
+
+  function refresh() {
+    const isPi = runtime.value === "pi";
+    for (const option of effort.options) {
+      option.disabled = Boolean(option.dataset.runtime && option.dataset.runtime !== runtime.value);
+    }
+    if (effort.selectedOptions[0]?.disabled) {
+      effort.value = "medium";
+    }
+    sandboxField.hidden = isPi;
+    approvalField.hidden = isPi;
+    param.textContent = isPi ? "(Pi: --append-system-prompt)" : "(Codex: -c developer_instructions)";
+    instructionsHelp.textContent = isPi
+      ? "Editable later; applies from the next reply."
+      : "Fixed once the agent is created.";
+    summaryName.textContent = name.value.trim() ? "@" + name.value.trim() : "New agent";
+    summaryMeta.textContent =
+      (isPi ? "Pi" : "Codex") + " · " + (model.value.trim() || "default model") + " · " + effort.value +
+      (instructions.value.trim() ? " · instructions" : "");
+  }
+  for (const control of [name, runtime, model, effort, instructions]) {
+    control.addEventListener("input", refresh);
+    control.addEventListener("change", refresh);
+  }
+  removeButton.setAttribute("aria-label", "Remove agent");
+  removeButton.addEventListener("click", (event) => {
+    event.preventDefault();
+    row.remove();
+    updateRoomAgentsHeading();
+  });
+  refresh();
+  return row;
+}
+
+function renderRoomAgentRows(agents) {
+  ui.roomAgentList.replaceChildren(...agents.map((agent) => createRoomAgentRow(agent, false)));
+  updateRoomAgentsHeading();
+}
+
+function updateRoomAgentsHeading() {
+  const count = ui.roomAgentList.children.length;
+  document.getElementById("roomAgentsLabel").textContent = count ? "Agents (" + count + ")" : "Agents";
+  ui.roomAddAgentButton.disabled = count >= 16;
+}
+
+function collectRoomAgents() {
+  return [...ui.roomAgentList.children].map((row) => {
+    const fields = row.roomAgent;
+    const agent = {
+      name: fields.name.value,
+      runtime: fields.runtime.value,
+      model: fields.model.value,
+      reasoningEffort: fields.effort.value,
+      instructions: fields.instructions.value,
+    };
+    if (fields.runtime.value === "codex") {
+      agent.sandbox = fields.sandbox.value;
+      agent.askForApproval = fields.approval.value;
+    }
+    return agent;
+  });
 }
 
 function openRoomDialog(mode, room) {
@@ -691,6 +1102,17 @@ function openRoomDialog(mode, room) {
   ui.roomNameInput.value = room ? room.name : "";
   ui.maxAgentFanoutInput.value = room ? room.maxAgentFanout : 4;
   ui.maxAgentChatTurnsInput.value = room ? room.maxAgentChatTurns : 8;
+  ui.roomTemplateField.hidden = mode !== "create";
+  ui.roomTemplateInput.value = "";
+  ui.roomAgentsField.hidden = mode !== "create";
+  ui.roomDialog.classList.toggle("wide-dialog", mode === "create");
+  ui.roomTemplateHelp.textContent = "Start with no agents, or add some below.";
+  renderRoomAgentRows([]);
+  if (mode === "create") {
+    loadRoomTemplates().catch((error) => {
+      ui.roomDialogError.textContent = error.message;
+    });
+  }
   ui.roomDialog.showModal();
   ui.roomNameInput.focus();
   ui.roomNameInput.select();
@@ -706,6 +1128,12 @@ async function saveRoom(event) {
     maxAgentFanout: Number(ui.maxAgentFanoutInput.value),
     maxAgentChatTurns: Number(ui.maxAgentChatTurnsInput.value),
   };
+  if (state.roomDialogMode === "create") {
+    if (selectedRoomTemplate()) {
+      roomSettings.template = ui.roomTemplateInput.value;
+    }
+    roomSettings.agents = collectRoomAgents();
+  }
   try {
     if (state.roomDialogMode === "create") {
       const result = await request("/api/rooms", {
@@ -737,15 +1165,18 @@ async function saveRoom(event) {
 function openAgentDialog(mode, agent) {
   state.agentDialogMode = mode;
   state.dialogAgentId = agent ? agent.id : null;
+  state.dialogAgentRuntime = agent ? agent.runtime : null;
+  state.dialogAgentInstructions = agent ? agent.instructions || "" : "";
   ui.agentDialogError.textContent = "";
   ui.agentDialogTitle.textContent = mode === "create" ? "Add an agent" : "Agent settings";
   ui.saveAgentButton.textContent = mode === "create" ? "Add agent" : "Save";
   ui.agentNameInput.value = agent ? agent.name : "";
   ui.agentRuntimeInput.value = agent ? agent.runtime : "codex";
-  ui.agentModelInput.value = agent ? agent.model : "gpt-6-luna";
+  ui.agentModelInput.value = agent ? agent.model : "";
   ui.agentReasoningEffortInput.value = agent ? agent.reasoningEffort : "medium";
   ui.agentSandboxInput.value = agent ? agent.sandbox : "read-only";
   ui.agentApprovalInput.value = agent ? agent.askForApproval : "never";
+  ui.agentInstructionsInput.value = state.dialogAgentInstructions;
   updateAgentRuntimeFields();
   ui.agentDialog.showModal();
   ui.agentNameInput.focus();
@@ -755,17 +1186,12 @@ function openAgentDialog(mode, agent) {
 function updateAgentRuntimeFields() {
   const runtime = ui.agentRuntimeInput.value;
   const isPi = runtime === "pi";
-  if (isPi && ui.agentModelInput.value === "gpt-6-luna") {
-    ui.agentModelInput.value = "llm-gateway/gpt-6-luna";
-  } else if (!isPi && ui.agentModelInput.value === "llm-gateway/gpt-6-luna") {
-    ui.agentModelInput.value = "gpt-6-luna";
-  }
   ui.agentRuntimeHelp.textContent = isPi
     ? "Pi uses its configured tools and can read, write, and run commands with your account permissions."
     : "Codex runs with the sandbox and approval mode configured below.";
   ui.agentModelHelp.textContent = isPi
-    ? "Enter a Pi model ID; provider/model is supported."
-    : "Enter a model ID supported by Codex.";
+    ? "Leave empty to use Pi's configured default, or enter a model ID (provider/model is supported)."
+    : "Leave empty to use Codex's configured default, or enter a model ID supported by Codex.";
   ui.agentReasoningEffortHelp.textContent = isPi
     ? "This value is passed to Pi as its thinking level."
     : "Supported reasoning efforts depend on the selected model.";
@@ -773,6 +1199,23 @@ function updateAgentRuntimeFields() {
     "Read-only: no writes. Workspace write: edit files under the workspace. Danger full access: no sandbox restrictions.";
   ui.agentApprovalHelp.textContent =
     "Never: run without prompting. On request: ask before sensitive actions.";
+
+  // Codex fixes developer_instructions when its session is created, so an
+  // existing Codex agent keeps them unless its runtime is switched.
+  const instructionsLocked =
+    state.agentDialogMode !== "create" && !isPi && state.dialogAgentRuntime === "codex";
+  if (instructionsLocked) {
+    ui.agentInstructionsInput.value = state.dialogAgentInstructions;
+  }
+  ui.agentInstructionsInput.readOnly = instructionsLocked;
+  ui.agentInstructionsParam.textContent = isPi
+    ? "(Pi: --append-system-prompt)"
+    : "(Codex: -c developer_instructions)";
+  ui.agentInstructionsHelp.textContent = isPi
+    ? "Sent as part of the system prompt on every reply. Changes apply from the next reply."
+    : instructionsLocked
+      ? "Fixed when this Codex agent was created and cannot be changed."
+      : "Fixed when the Codex session is created; it cannot be changed after the agent is created.";
 
   // Sandbox and approval only apply to the Codex runtime.
   ui.agentSandboxField.hidden = isPi;
@@ -799,6 +1242,9 @@ async function saveAgent(event) {
     sandbox: ui.agentSandboxInput.value,
     askForApproval: ui.agentApprovalInput.value,
   };
+  if (!ui.agentInstructionsInput.readOnly) {
+    agentSettings.instructions = ui.agentInstructionsInput.value;
+  }
   const roomId = state.activeRoomId;
   try {
     if (state.agentDialogMode === "create") {
@@ -924,54 +1370,9 @@ async function handleAgentListClick(event) {
   }
 }
 
-async function consumeEventStream(response, onEvent) {
-  if (!response.body) {
-    throw new Error("Streaming is not available in this browser.");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = "";
-  function consumeBlock(block) {
-    const data = block
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (!data) {
-      return;
-    }
-    try {
-      onEvent(JSON.parse(data));
-    } catch (_error) {
-      return;
-    }
-  }
-  while (true) {
-    const result = await reader.read();
-    pending += decoder.decode(result.value || new Uint8Array(), { stream: !result.done });
-    let boundary = pending.indexOf("\n\n");
-    while (boundary >= 0) {
-      consumeBlock(pending.slice(0, boundary));
-      pending = pending.slice(boundary + 2);
-      boundary = pending.indexOf("\n\n");
-    }
-    if (result.done) {
-      break;
-    }
-  }
-  if (pending.trim()) {
-    consumeBlock(pending);
-  }
-}
-
 async function sendMessage(event) {
   event.preventDefault();
-  if (
-    state.busy ||
-    (state.activeWorkId && state.activeWorkRoomId === state.activeRoomId) ||
-    !state.activeRoomId ||
-    state.agents.length === 0
-  ) {
+  if (state.sending || !state.activeRoomId || state.agents.length === 0) {
     return;
   }
   const message = ui.messageInput.value;
@@ -981,35 +1382,71 @@ async function sendMessage(event) {
   const roomId = state.activeRoomId;
   const quote = state.pendingQuote;
   hideMentionMenu();
-  ui.messageInput.value = "";
-  state.drafts.set(roomId, "");
-  resizeComposer();
   const payload = { message };
   if (quote) {
     payload.quoteMessageId = quote.id;
   }
-  await submitAgentMessage(roomId, payload, message, "You", message, quote);
+  state.sending = true;
+  ui.streamError.textContent = "";
+  ui.streamError.classList.remove("stream-stopped");
+  updateComposerAvailability();
+  try {
+    const result = await request("/api/rooms/" + encodeURIComponent(roomId) + "/messages", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (state.drafts.get(roomId) === message || state.drafts.get(roomId) === undefined) {
+      state.drafts.set(roomId, "");
+    }
+    if (quote && state.quoteDrafts.get(roomId)?.id === quote.id) {
+      state.quoteDrafts.delete(roomId);
+    }
+    if (state.activeRoomId === roomId) {
+      if (ui.messageInput.value === message) {
+        ui.messageInput.value = "";
+        resizeComposer();
+      }
+      if (quote && state.pendingQuote?.id === quote.id) {
+        state.pendingQuote = null;
+        renderQuoteDraft();
+      }
+      for (const item of result.messages || []) {
+        upsertMessage(item, false);
+      }
+      scrollToLatest();
+    }
+    refreshRooms().catch(() => {});
+  } catch (error) {
+    if (state.activeRoomId === roomId) {
+      ui.streamError.textContent = error.message;
+    }
+  } finally {
+    state.sending = false;
+    updateComposerAvailability();
+    if (state.activeRoomId === roomId) {
+      ui.messageInput.focus();
+    }
+  }
 }
 
-async function stopAgentWork() {
-  const roomId = state.activeWorkRoomId;
-  const workId = state.activeWorkId;
-  if (!roomId || !workId || state.stopRequested) {
+async function stopRoomWork() {
+  const roomId = state.activeRoomId;
+  if (!roomId || state.stopRequested || state.activeCount === 0) {
     return;
   }
   state.stopRequested = true;
   updateComposerAvailability();
   try {
-    const result = await request(
-      "/api/rooms/" + encodeURIComponent(roomId) + "/work/" + encodeURIComponent(workId) + "/stop",
-      { method: "POST", body: "{}" },
-    );
-    if (!result.stopping) {
-      state.stopRequested = false;
-      updateComposerAvailability();
+    await request("/api/rooms/" + encodeURIComponent(roomId) + "/stop", {
+      method: "POST",
+      body: "{}",
+    });
+    if (state.activeRoomId === roomId) {
+      ui.streamError.classList.add("stream-stopped");
+      ui.streamError.textContent = "Agent work stopped.";
     }
   } catch (error) {
-    if (state.activeWorkId === workId) {
+    if (state.activeRoomId === roomId) {
       state.stopRequested = false;
       ui.streamError.classList.remove("stream-stopped");
       ui.streamError.textContent = error.message;
@@ -1018,226 +1455,31 @@ async function stopAgentWork() {
   }
 }
 
-async function submitAgentMessage(roomId, payload, userContent, userAuthorName, restoreDraft, userQuote) {
-  if (
-    state.busy ||
-    (state.activeWorkId && state.activeWorkRoomId === roomId) ||
-    state.activeRoomId !== roomId ||
-    state.agents.length === 0
-  ) {
-    return;
-  }
-  state.busy = true;
-  state.activeWorkId = null;
-  state.activeWorkRoomId = null;
-  state.stopRequested = false;
-  ui.streamError.textContent = "";
-  ui.streamError.classList.remove("stream-stopped");
-  updateComposerAvailability();
-  const workId = createWorkId();
-  const assistantCards = new Map();
-  const startedIds = new Set();
-  const completedIds = new Set();
-  let userMessageAdded = false;
-  let completed = false;
-  let requestAccepted = false;
-
-  try {
-    const response = await fetch("/api/rooms/" + encodeURIComponent(roomId) + "/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CSRF-Token": state.csrfToken,
-      },
-      credentials: "same-origin",
-      cache: "no-store",
-      body: JSON.stringify({ ...payload, workId }),
-    });
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(typeof errorData.error === "string" ? errorData.error : "The request could not be completed.");
-    }
-    requestAccepted = true;
-    if (userQuote) {
-      if (state.quoteDrafts.get(roomId)?.id === userQuote.id) {
-        state.quoteDrafts.delete(roomId);
-      }
-      if (state.activeRoomId === roomId && state.pendingQuote?.id === userQuote.id) {
-        state.pendingQuote = null;
-        renderQuoteDraft();
-      }
-    }
-    await consumeEventStream(response, (eventData) => {
-      if (eventData.type === "work_started") {
-        if (eventData.workId === workId) {
-          state.activeWorkId = eventData.workId;
-          state.activeWorkRoomId = roomId;
-          updateComposerAvailability();
-        }
-        return;
-      }
-      const assistantId = String(eventData.assistantId || "");
-      if (eventData.type === "started") {
-        completed = false;
-        startedIds.add(assistantId);
-        if (state.activeRoomId === roomId) {
-          if (!userMessageAdded) {
-            ui.messages.append(
-              createMessageCard({
-                id: eventData.userMessageId,
-                role: "user",
-                authorName: eventData.userAuthorName || userAuthorName,
-                content: userContent,
-                quote: userQuote,
-                status: "complete",
-              }),
-            );
-            userMessageAdded = true;
-          }
-          const card = createMessageCard({
-            id: eventData.assistantId,
-            agentId: eventData.agentId,
-            role: "assistant",
-            authorName: eventData.agentName,
-            content: "",
-            quote: eventData.quote || null,
-            status: "pending",
-          });
-          assistantCards.set(assistantId, {
-            card,
-            bubble: card.querySelector(".message-bubble"),
-            agentId: eventData.agentId,
-            pendingChunks: [],
-            frameId: null,
-            textNode: null,
-          });
-          ui.messages.append(card);
-          scrollToLatest();
-        }
-      } else if (eventData.type === "delta" && typeof eventData.text === "string") {
-        const entry = assistantCards.get(assistantId);
-        if (state.activeRoomId === roomId && entry && entry.bubble.isConnected) {
-          queueAssistantOutput(entry, eventData.text);
-        }
-      } else if (eventData.type === "done") {
-        completedIds.add(assistantId);
-        const entry = assistantCards.get(assistantId);
-        if (state.activeRoomId === roomId && entry) {
-          flushAssistantOutput(entry);
-          entry.card.classList.remove("message-failed");
-          entry.card.dataset.status = "complete";
-          addQuoteControl(entry.card);
-        }
-        completed = startedIds.size > 0 && completedIds.size === startedIds.size;
-      } else if (eventData.type === "error") {
-        completedIds.add(assistantId);
-        if (state.activeRoomId === roomId) {
-          ui.streamError.textContent = eventData.message;
-          const entry = assistantCards.get(assistantId);
-          if (entry) {
-            flushAssistantOutput(entry);
-            entry.card.classList.add("message-failed");
-            entry.card.dataset.status = "error";
-            if (entry.bubble.textContent === "Thinking…") {
-              entry.bubble.textContent = eventData.message;
-            }
-          }
-        }
-        completed = startedIds.size > 0 && completedIds.size === startedIds.size;
-      } else if (eventData.type === "stopped") {
-        completedIds.add(assistantId);
-        const entry = assistantCards.get(assistantId);
-        if (entry) {
-          flushAssistantOutput(entry);
-          if (entry.bubble.textContent === "Thinking…") {
-            entry.bubble.textContent = "Stopped by you.";
-          }
-          addStoppedMessageNote(entry.card);
-        }
-        completed = startedIds.size > 0 && completedIds.size === startedIds.size;
-      } else if (eventData.type === "work_stopped") {
-        if (state.activeRoomId === roomId) {
-          ui.streamError.classList.add("stream-stopped");
-          ui.streamError.textContent = "Agent work stopped.";
-        }
-        completed = startedIds.size === completedIds.size;
-      } else if (eventData.type === "notice" && typeof eventData.message === "string") {
-        if (state.activeRoomId === roomId) {
-          ui.streamError.textContent = eventData.message;
-        }
-      }
-    });
-    if (!completed && state.activeRoomId === roomId && !ui.streamError.textContent) {
-      ui.streamError.textContent = "The connection ended before the reply was saved.";
-    }
-  } catch (error) {
-    if (state.activeRoomId === roomId) {
-      ui.streamError.textContent = error.message;
-      if (!requestAccepted && restoreDraft !== null && !ui.messageInput.value) {
-        ui.messageInput.value = restoreDraft;
-        state.drafts.set(roomId, restoreDraft);
-        resizeComposer();
-      }
-    }
-  } finally {
-    state.busy = false;
-    if (state.activeWorkId === workId || state.activeWorkRoomId === roomId) {
-      state.activeWorkId = null;
-      state.activeWorkRoomId = null;
-      state.stopRequested = false;
-    }
-    updateComposerAvailability();
-    for (const entry of assistantCards.values()) {
-      flushAssistantOutput(entry);
-    }
-    const allStreamCardsVisible =
-      assistantCards.size === startedIds.size &&
-      [...assistantCards.values()].every((entry) => entry.bubble.isConnected);
-    const preserveScrollTop =
-      state.activeRoomId === roomId && !isMessagesNearBottom() ? ui.messages.scrollTop : null;
-    if (state.activeRoomId === roomId && (!completed || !allStreamCardsVisible)) {
-      await selectRoom(
-        roomId,
-        preserveScrollTop === null ? undefined : { preserveScrollTop },
-      );
-    }
-    refreshRooms().catch(() => {});
-  }
-}
-
 function updateComposerAvailability() {
   const hasRoom = Boolean(state.activeRoomId);
   const hasAgents = state.agents.length > 0;
-  const roomHasActiveWork =
-    Boolean(state.activeWorkId) && state.activeWorkRoomId === state.activeRoomId;
-  const roomIsBusy = state.busy || roomHasActiveWork;
   const maxAgentFanout = state.activeRoom?.maxAgentFanout ?? 4;
   const maxAgentChatTurns = state.activeRoom?.maxAgentChatTurns ?? 8;
-  const canStop = roomHasActiveWork;
-  ui.messageInput.disabled = roomIsBusy || !hasRoom;
-  ui.sendButton.disabled = roomIsBusy || !hasRoom || !hasAgents;
-  ui.sendButton.hidden = canStop;
+  const canStop = hasRoom && state.activeCount > 0;
+  ui.messageInput.disabled = !hasRoom;
+  ui.sendButton.disabled = state.sending || !hasRoom || !hasAgents;
   ui.stopButton.hidden = !canStop;
   ui.stopButton.disabled = state.stopRequested;
-  ui.stopButton.textContent = state.stopRequested ? "Stopping…" : "Stop";
-  ui.clearQuoteButton.disabled = roomIsBusy || !state.pendingQuote;
+  ui.stopButton.textContent = state.stopRequested ? "Stopping…" : "Stop all";
+  ui.clearQuoteButton.disabled = !state.pendingQuote;
   const followupNote =
-    maxAgentChatTurns === 0
-      ? "Agent follow-ups are disabled."
-      : "Each user message can trigger up to " + maxAgentChatTurns + " agent follow-up replies.";
+    maxAgentChatTurns === 0 ? "follow-ups off" : "up to " + maxAgentChatTurns + " follow-ups";
+  const runningCount = state.activeCount - state.queuedCount;
+  const activityNote = canStop
+    ? runningCount + " running" +
+      (state.queuedCount > 0 ? " · " + state.queuedCount + " queued" : "") +
+      " — new messages join each agent's queue"
+    : null;
+  ui.composerNote.classList.toggle("is-active", canStop);
   ui.composerNote.textContent =
-    canStop
-      ? state.stopRequested
-        ? "Stopping agent work…"
-        : "Agents are working. Stop to cancel this message and its follow-ups."
-      : "Mention up to " +
-        maxAgentFanout +
-        " agents with @name. " +
-        followupNote +
-        " Enter to send; Shift+Enter for a new line.";
-  for (const button of ui.messages.querySelectorAll(".quote-message-button")) {
-    button.disabled = roomIsBusy;
-  }
+    activityNote ||
+    "@name to mention up to " + maxAgentFanout + " agents · " + followupNote +
+      " · Enter to send, Shift+Enter for a new line";
   ui.messageInput.placeholder = hasAgents ? "Type @ to choose agents" : "Add an agent to this room first";
 }
 
@@ -1313,6 +1555,24 @@ ui.roomList.addEventListener("click", (event) => {
   });
 });
 ui.roomForm.addEventListener("submit", saveRoom);
+// Open a collapsed agent row so the browser can focus its invalid field.
+ui.roomForm.addEventListener(
+  "invalid",
+  (event) => {
+    const row = event.target instanceof Element ? event.target.closest("details") : null;
+    if (row) {
+      row.open = true;
+    }
+  },
+  true,
+);
+ui.roomTemplateInput.addEventListener("change", updateRoomTemplateFields);
+ui.roomAddAgentButton.addEventListener("click", () => {
+  const row = createRoomAgentRow({}, true);
+  ui.roomAgentList.append(row);
+  updateRoomAgentsHeading();
+  row.roomAgent.name.focus();
+});
 ui.cancelRoomButton.addEventListener("click", () => ui.roomDialog.close());
 ui.newAgentButton.addEventListener("click", () => openAgentDialog("create", null));
 ui.agentList.addEventListener("click", (event) => {
@@ -1329,7 +1589,7 @@ ui.loadOlderButton.addEventListener("click", () => {
   });
 });
 ui.composeForm.addEventListener("submit", sendMessage);
-ui.stopButton.addEventListener("click", stopAgentWork);
+ui.stopButton.addEventListener("click", stopRoomWork);
 ui.clearQuoteButton.addEventListener("click", () => {
   if (!state.activeRoomId) {
     return;
@@ -1376,13 +1636,37 @@ ui.mentionMenu.addEventListener("click", (event) => {
     chooseMention(option.dataset.agentId);
   }
 });
+function toggleQuotedMessage(reference) {
+  const expanded = reference.classList.toggle("expanded");
+  reference.setAttribute("aria-expanded", expanded ? "true" : "false");
+}
+
+ui.messages.addEventListener("keydown", (event) => {
+  if (
+    (event.key === "Enter" || event.key === " ") &&
+    event.target instanceof Element &&
+    event.target.classList.contains("quoted-message")
+  ) {
+    event.preventDefault();
+    toggleQuotedMessage(event.target);
+  }
+});
+
 ui.messages.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) {
     return;
   }
-  const button = event.target.closest('button[data-action="quote-message"]');
+  const reference = event.target.closest(".message-card > .quoted-message");
+  if (reference && !window.getSelection()?.toString()) {
+    toggleQuotedMessage(reference);
+    return;
+  }
+  const button = event.target.closest("button[data-action]");
   const card = button && button.closest(".message-card");
-  if (button && card && card.dataset.status === "complete") {
+  if (!button || !card) {
+    return;
+  }
+  if (button.dataset.action === "quote-message" && card.dataset.status === "complete") {
     selectMessageQuote(card);
   }
 });
@@ -1394,5 +1678,11 @@ for (const dialog of [ui.roomDialog, ui.agentDialog]) {
     }
   });
 }
+
+window.addEventListener("popstate", () => {
+  openRoomFromLocation().catch((error) => {
+    ui.streamError.textContent = error.message;
+  });
+});
 
 initialize();
