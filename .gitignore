@@ -2,3 +2,6 @@ data/
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Local-only Chinese docs
+README.zh-CN.md
