@@ -1483,3 +1483,16 @@ button:disabled {
 .message-card[hidden] {
   display: none;
 }
+
+/* Raw Markdown view of an agent reply. */
+.message-bubble.message-source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  background: #fafbfc;
+}
+
+.message-actions {
+  gap: 12px;
+}

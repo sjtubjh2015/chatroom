@@ -763,6 +763,9 @@ function updateMessageCard(card, message) {
   } else if (status === "complete") {
     addMessageAction(card, "quote-message", "Quote");
   }
+  if (message.role !== "user" && message.content && status !== "pending") {
+    addMessageAction(card, "toggle-source", bubble.showSource ? "View rendered" : "View source");
+  }
 }
 
 function createQuotedMessage(quote) {
@@ -785,8 +788,11 @@ function addMessageAction(card, action, text) {
   if (!card.dataset.messageId) {
     return;
   }
-  const actions = document.createElement("div");
-  actions.className = "message-actions";
+  let actions = card.querySelector(":scope > .message-actions");
+  if (!actions) {
+    actions = document.createElement("div");
+    actions.className = "message-actions";
+  }
   const button = document.createElement("button");
   button.className = "quote-message-button";
   button.type = "button";
@@ -920,6 +926,10 @@ function highlightMentions(root) {
 
 // Agent replies render as Markdown; user messages and placeholders stay plain text.
 function setBubbleContent(bubble, text, asMarkdown) {
+  bubble.canMarkdown = asMarkdown;
+  // "View source" shows the raw Markdown exactly as the agent wrote it.
+  asMarkdown = asMarkdown && !bubble.showSource;
+  bubble.classList.toggle("message-source", Boolean(bubble.showSource && bubble.canMarkdown));
   if (bubble.rawText === text && bubble.isMarkdown === asMarkdown) {
     return;
   }
@@ -1948,8 +1958,23 @@ ui.messages.addEventListener("click", (event) => {
   }
   if (button.dataset.action === "quote-message" && card.dataset.status === "complete") {
     selectMessageQuote(card);
+  } else if (button.dataset.action === "toggle-source") {
+    toggleMessageSource(card, button);
   }
 });
+
+function toggleMessageSource(card, button) {
+  const bubble = card.querySelector(".message-bubble");
+  if (!bubble || typeof bubble.rawText !== "string") {
+    return;
+  }
+  bubble.showSource = !bubble.showSource;
+  const text = bubble.rawText;
+  bubble.rawText = null;
+  setBubbleContent(bubble, text, true);
+  button.textContent = bubble.showSource ? "View rendered" : "View source";
+  button.setAttribute("aria-pressed", bubble.showSource ? "true" : "false");
+}
 ui.mobileMenuButton.addEventListener("click", () => ui.sidebar.classList.toggle("sidebar-open"));
 for (const dialog of [ui.roomDialog, ui.agentDialog]) {
   dialog.addEventListener("click", (event) => {
