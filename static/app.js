@@ -31,6 +31,7 @@ const state = {
   dialogAgentRuntime: null,
   dialogAgentInstructions: "",
   mentionStart: null,
+  mentionActiveId: null,
 };
 
 const ACTIVE_ROOM_STORAGE_KEY = "chatroom.activeRoomId";
@@ -97,6 +98,7 @@ const ui = {
   agentApprovalInput: document.getElementById("agentApprovalInput"),
   agentApprovalHelp: document.getElementById("agentApprovalHelp"),
   agentInstructionsInput: document.getElementById("agentInstructionsInput"),
+  agentSessionInput: document.getElementById("agentSessionInput"),
   agentInstructionsParam: document.getElementById("agentInstructionsParam"),
   agentInstructionsHelp: document.getElementById("agentInstructionsHelp"),
   agentDialogError: document.getElementById("agentDialogError"),
@@ -1464,6 +1466,7 @@ function openAgentDialog(mode, agent) {
   ui.agentSandboxInput.value = agent ? agent.sandbox : "read-only";
   ui.agentApprovalInput.value = agent ? agent.askForApproval : "never";
   ui.agentInstructionsInput.value = state.dialogAgentInstructions;
+  ui.agentSessionInput.value = agent ? agent.sessionId || "" : "";
   updateAgentRuntimeFields();
   ui.agentDialog.showModal();
   ui.agentNameInput.focus();
@@ -1532,6 +1535,7 @@ async function saveAgent(event) {
   if (!ui.agentInstructionsInput.readOnly) {
     agentSettings.instructions = ui.agentInstructionsInput.value;
   }
+  agentSettings.sessionId = ui.agentSessionInput.value;
   const roomId = state.activeRoomId;
   try {
     if (state.agentDialogMode === "create") {
@@ -1781,6 +1785,9 @@ function hideMentionMenu() {
   ui.mentionMenu.hidden = true;
   ui.mentionMenu.replaceChildren();
   state.mentionStart = null;
+  state.mentionActiveId = null;
+  ui.messageInput.setAttribute("aria-expanded", "false");
+  ui.messageInput.removeAttribute("aria-activedescendant");
 }
 
 function updateMentionMenu() {
@@ -1803,17 +1810,58 @@ function updateMentionMenu() {
     return;
   }
   state.mentionStart = { at, cursor };
+  const shown = matches.slice(0, 8);
+  // Keep the highlighted agent while typing narrows the list; otherwise start at the top.
+  const previous = state.mentionActiveId;
+  state.mentionActiveId = shown.some((agent) => agent.id === previous) ? previous : shown[0].id;
   ui.mentionMenu.replaceChildren();
-  for (const agent of matches.slice(0, 8)) {
+  for (const agent of shown) {
     const option = document.createElement("button");
     option.className = "mention-option";
     option.type = "button";
+    option.tabIndex = -1;
+    option.id = "mention-option-" + agent.id;
     option.setAttribute("role", "option");
     option.textContent = agent.name;
     option.dataset.agentId = agent.id;
     ui.mentionMenu.append(option);
   }
   ui.mentionMenu.hidden = false;
+  ui.messageInput.setAttribute("aria-expanded", "true");
+  renderMentionActive();
+}
+
+function mentionOptions() {
+  return [...ui.mentionMenu.querySelectorAll("[data-agent-id]")];
+}
+
+function renderMentionActive() {
+  let activeOption = null;
+  for (const option of mentionOptions()) {
+    const active = option.dataset.agentId === state.mentionActiveId;
+    option.classList.toggle("is-active", active);
+    option.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) {
+      activeOption = option;
+    }
+  }
+  if (activeOption) {
+    ui.messageInput.setAttribute("aria-activedescendant", activeOption.id);
+    activeOption.scrollIntoView({ block: "nearest" });
+  } else {
+    ui.messageInput.removeAttribute("aria-activedescendant");
+  }
+}
+
+function moveMentionActive(step) {
+  const options = mentionOptions();
+  if (!options.length) {
+    return;
+  }
+  const current = options.findIndex((option) => option.dataset.agentId === state.mentionActiveId);
+  const next = (current + step + options.length) % options.length;
+  state.mentionActiveId = options[next].dataset.agentId;
+  renderMentionActive();
 }
 
 function chooseMention(agentId) {
@@ -1870,7 +1918,19 @@ ui.agentList.addEventListener("click", (event) => {
   });
 });
 ui.agentForm.addEventListener("submit", saveAgent);
-ui.agentRuntimeInput.addEventListener("change", updateAgentRuntimeFields);
+ui.agentRuntimeInput.addEventListener("change", () => {
+  // A session ID belongs to one CLI, so switching runtime starts a new session.
+  const original = state.agents.find((item) => item.id === state.dialogAgentId);
+  if (original && original.sessionId) {
+    const sameRuntime = ui.agentRuntimeInput.value === original.runtime;
+    if (!sameRuntime && ui.agentSessionInput.value === original.sessionId) {
+      ui.agentSessionInput.value = "";
+    } else if (sameRuntime && !ui.agentSessionInput.value) {
+      ui.agentSessionInput.value = original.sessionId;
+    }
+  }
+  updateAgentRuntimeFields();
+});
 ui.cancelAgentButton.addEventListener("click", () => ui.agentDialog.close());
 ui.clearAgentFilterButton.addEventListener("click", () => setAgentFilter(null));
 ui.loadOlderButton.addEventListener("click", () => {
@@ -1897,13 +1957,35 @@ ui.messageInput.addEventListener("input", () => {
   updateMentionMenu();
 });
 ui.messageInput.addEventListener("click", updateMentionMenu);
-ui.messageInput.addEventListener("keyup", updateMentionMenu);
+ui.messageInput.addEventListener("keyup", (event) => {
+  // Navigation keys are handled on keydown; rebuilding here would reset the highlight.
+  if (!MENTION_NAV_KEYS.has(event.key)) {
+    updateMentionMenu();
+  }
+});
+ui.mentionMenu.addEventListener("mousemove", (event) => {
+  const option = event.target instanceof Element ? event.target.closest("[data-agent-id]") : null;
+  if (option && option.dataset.agentId !== state.mentionActiveId) {
+    state.mentionActiveId = option.dataset.agentId;
+    renderMentionActive();
+  }
+});
+const MENTION_NAV_KEYS = new Set(["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"]);
+
 ui.messageInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !ui.mentionMenu.hidden) {
-    const firstOption = ui.mentionMenu.querySelector("[data-agent-id]");
-    if (firstOption) {
+  // Ignore keys used to confirm IME composition (e.g. Chinese input).
+  if (event.isComposing) {
+    return;
+  }
+  if (!ui.mentionMenu.hidden && mentionOptions().length) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      chooseMention(firstOption.dataset.agentId);
+      moveMentionActive(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
+      event.preventDefault();
+      chooseMention(state.mentionActiveId || mentionOptions()[0].dataset.agentId);
       return;
     }
   }

@@ -303,7 +303,7 @@ ROOM_TEMPLATES: dict[str, dict[str, Any]] = {
 
 MAX_ROOM_CREATE_AGENTS = 16
 AGENT_SETTING_FIELDS = frozenset(
-    {"name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval", "instructions"}
+    {"name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval", "instructions", "sessionId"}
 )
 
 
@@ -362,6 +362,8 @@ class Settings:
     codex_bin: str
     pi_bin: str | None
     agent_timeout_seconds: int
+    # Pi's own session store, searched for session IDs set on an agent.
+    pi_sessions_root: Path | None = None
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -884,6 +886,26 @@ def canonical_uuid(value: Any) -> str | None:
     return result
 
 
+def pi_sessions_root(settings: Settings) -> Path:
+    if settings.pi_sessions_root is not None:
+        return settings.pi_sessions_root
+    if os.environ.get("PI_CODING_AGENT_SESSION_DIR"):
+        return Path(os.environ["PI_CODING_AGENT_SESSION_DIR"]).expanduser()
+    agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+    return agent_dir.expanduser() / "sessions"
+
+
+def find_pi_session_dir(settings: Settings, session_id: str) -> Path | None:
+    # session_id is a canonical UUID, so the pattern has no glob metacharacters.
+    root = pi_sessions_root(settings)
+    if not root.is_dir():
+        return None
+    for match in sorted(root.glob(f"*/*_{session_id}.jsonl")) + sorted(root.glob(f"*_{session_id}.jsonl")):
+        if match.is_file():
+            return match.parent
+    return None
+
+
 def pi_session_directory(settings: Settings, agent_id: str, create: bool = False) -> Path:
     valid_agent_id = canonical_uuid(agent_id)
     if valid_agent_id is None:
@@ -915,15 +937,6 @@ def pi_session_directory(settings: Settings, agent_id: str, create: bool = False
         if not agent_dir.is_dir() or agent_dir.resolve(strict=True).parent != resolved_root:
             raise ValueError("Pi agent session storage is invalid.")
     return agent_dir
-
-
-def remove_pi_session_directory(settings: Settings, agent_id: str) -> None:
-    agent_dir = pi_session_directory(settings, agent_id)
-    if not agent_dir.exists():
-        return
-    if agent_dir.is_symlink() or not agent_dir.is_dir():
-        raise ValueError("Pi agent session storage is invalid.")
-    shutil.rmtree(agent_dir)
 
 
 def iso_timestamp(timestamp: int) -> str:
@@ -1669,6 +1682,14 @@ class ChatroomServer(ThreadingHTTPServer):
         LOGGER.error("request_failed")
 
 
+def session_columns(runtime: str, session_id: str | None) -> tuple[str | None, str | None]:
+    """Map an agent's session ID to (codex_thread_id, pi_session_id)."""
+    return (session_id, None) if runtime == "codex" else (None, session_id)
+
+
+SESSION_TAKEN = "This session ID is already used by another agent."
+
+
 class ChatroomHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1995,6 +2016,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                                 row["codex_thread_id"] is not None
                                 or row["pi_session_id"] is not None
                             ),
+                            "sessionId": row["codex_thread_id"] or row["pi_session_id"],
                             "createdAt": iso_timestamp(row["created_at"]),
                             "updatedAt": iso_timestamp(row["updated_at"]),
                             "messageCount": row["message_count"],
@@ -2254,16 +2276,18 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     connection.execute(
                         """INSERT INTO agents
                            (id, room_id, name, runtime, model, reasoning_effort,
-                            sandbox, ask_for_approval, instructions, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            sandbox, ask_for_approval, instructions,
+                            codex_thread_id, pi_session_id, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (agent["id"], room_id, agent["name"], agent["runtime"], agent["model"],
                          agent["reasoning_effort"], agent["sandbox"],
-                         agent["ask_for_approval"], agent["instructions"], now, now),
+                         agent["ask_for_approval"], agent["instructions"],
+                         *session_columns(agent["runtime"], agent["session_id"]), now, now),
                     )
         except sqlite3.IntegrityError as exc:
             if "chatrooms.name" in str(exc):
                 raise RequestError(409, ROOM_NAME_TAKEN) from None
-            raise
+            raise RequestError(409, SESSION_TAKEN) from None
         security_event("chatroom_created")
         if template_id is not None:
             security_event("chatroom_template_applied")
@@ -2370,14 +2394,18 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 connection.execute(
                     """INSERT INTO agents
                        (id, room_id, name, runtime, model, reasoning_effort,
-                        sandbox, ask_for_approval, instructions, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        sandbox, ask_for_approval, instructions,
+                        codex_thread_id, pi_session_id, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (agent_id, room_id, name, runtime, model, reasoning_effort,
-                     sandbox, ask_for_approval, instructions, now, now),
+                     sandbox, ask_for_approval, instructions,
+                     *session_columns(runtime, agent["session_id"]), now, now),
                 )
                 connection.execute(
                     "UPDATE chatrooms SET updated_at = ? WHERE id = ?", (now, room_id)
                 )
+        except sqlite3.IntegrityError:
+            raise RequestError(409, SESSION_TAKEN) from None
         finally:
             room_lock.release()
         security_event("agent_created")
@@ -2394,7 +2422,8 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     "sandbox": sandbox,
                     "askForApproval": ask_for_approval,
                     "instructions": instructions,
-                    "hasSession": False,
+                    "hasSession": agent["session_id"] is not None,
+                    "sessionId": agent["session_id"],
                     "createdAt": iso_timestamp(now),
                     "updatedAt": iso_timestamp(now),
                     "messageCount": 0,
@@ -2407,7 +2436,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
         payload = self.read_json_body()
         allowed_fields = {
             "name", "runtime", "model", "reasoningEffort", "sandbox", "askForApproval",
-            "instructions",
+            "instructions", "sessionId",
         }
         if not payload or not set(payload) <= allowed_fields:
             raise RequestError(400, "Invalid agent details.")
@@ -2458,6 +2487,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     instructions != agent["instructions"]
                     and runtime == "codex"
                     and agent["runtime"] == "codex"
+                    and "sessionId" not in payload
                 ):
                     raise RequestError(
                         400,
@@ -2470,42 +2500,26 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 if any(row["name"].casefold() == name.casefold() for row in names):
                     raise RequestError(409, "An agent with this name already exists in the chatroom.")
 
-            runtime_changed = runtime != agent["runtime"]
-            if runtime_changed:
-                if agent["codex_thread_id"] is not None:
-                    valid_thread_id = canonical_uuid(agent["codex_thread_id"])
-                    if valid_thread_id is None:
-                        raise RequestError(500, "The saved Codex session could not be identified.")
-                    try:
-                        subprocess.run(
-                            [self.settings.codex_bin, "delete", "--force", valid_thread_id],
-                            check=True,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=20,
-                        )
-                    except (OSError, subprocess.SubprocessError):
-                        raise RequestError(
-                            502,
-                            "The saved Codex session could not be deleted. Check Codex CLI status and retry.",
-                        ) from None
-                try:
-                    remove_pi_session_directory(self.settings, agent_id)
-                except (OSError, ValueError):
-                    raise RequestError(500, "The saved Pi session could not be deleted.") from None
+            # Session files are never deleted; a runtime switch just forgets the old ID.
+            if "sessionId" in payload:
+                session_id = self.valid_agent_session_id(payload["sessionId"])
+            elif runtime != agent["runtime"]:
+                session_id = None
+            else:
+                session_id = agent["codex_thread_id"] or agent["pi_session_id"]
 
             now = int(time.time())
-            with database(self.settings.db_path) as connection:
-                cursor = connection.execute(
-                    "UPDATE agents SET name = ?, runtime = ?, model = ?, reasoning_effort = ?, "
-                    "sandbox = ?, ask_for_approval = ?, instructions = ?, "
-                    "codex_thread_id = CASE WHEN ? THEN NULL ELSE codex_thread_id END, "
-                    "pi_session_id = CASE WHEN ? THEN NULL ELSE pi_session_id END, "
-                    "updated_at = ? WHERE id = ?",
-                    (name, runtime, model, reasoning_effort, sandbox, ask_for_approval,
-                     instructions, runtime_changed, runtime_changed, now, agent_id),
-                )
+            try:
+                with database(self.settings.db_path) as connection:
+                    cursor = connection.execute(
+                        "UPDATE agents SET name = ?, runtime = ?, model = ?, reasoning_effort = ?, "
+                        "sandbox = ?, ask_for_approval = ?, instructions = ?, "
+                        "codex_thread_id = ?, pi_session_id = ?, updated_at = ? WHERE id = ?",
+                        (name, runtime, model, reasoning_effort, sandbox, ask_for_approval,
+                         instructions, *session_columns(runtime, session_id), now, agent_id),
+                    )
+            except sqlite3.IntegrityError:
+                raise RequestError(409, SESSION_TAKEN) from None
             if cursor.rowcount == 0:
                 raise RequestError(404, "Agent not found.")
         finally:
@@ -2530,6 +2544,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 "sandbox": sandbox,
                 "askForApproval": ask_for_approval,
                 "instructions": instructions,
+                "sessionId": session_id,
                 "updatedAt": iso_timestamp(now),
             },
         )
@@ -2606,29 +2621,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 ).fetchone()
             if row is None:
                 raise RequestError(404, "Agent not found.")
-            thread_id = row["codex_thread_id"]
-            if thread_id is not None:
-                valid_thread_id = canonical_uuid(thread_id)
-                if valid_thread_id is None:
-                    raise RequestError(500, "The saved Codex session could not be identified.")
-                try:
-                    subprocess.run(
-                        [self.settings.codex_bin, "delete", "--force", valid_thread_id],
-                        check=True,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=20,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    raise RequestError(
-                        502,
-                        "The Codex session could not be deleted. Check Codex CLI status and retry.",
-                    ) from None
-            try:
-                remove_pi_session_directory(self.settings, agent_id)
-            except (OSError, ValueError):
-                raise RequestError(500, "The Pi session could not be deleted. The agent was kept.") from None
+            # Chatroom never deletes Codex or Pi session files.
             with database(self.settings.db_path) as connection:
                 connection.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
             security_event("agent_deleted")
@@ -2668,52 +2661,7 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                     )
                 agent_locks.append(lock)
 
-            sessions = []
-            for agent in agents:
-                thread_id = agent["codex_thread_id"]
-                if thread_id is None:
-                    continue
-                valid_thread_id = canonical_uuid(thread_id)
-                if valid_thread_id is None:
-                    raise RequestError(500, "A saved Codex session could not be identified.")
-                sessions.append((agent["id"], valid_thread_id))
-
-            for agent_id, thread_id in sessions:
-                try:
-                    subprocess.run(
-                        [self.settings.codex_bin, "delete", "--force", thread_id],
-                        check=True,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=20,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    raise RequestError(
-                        502,
-                        "A saved Codex session could not be deleted. The chatroom was kept; retry after checking Codex CLI status.",
-                    ) from None
-                with database(self.settings.db_path) as connection:
-                    connection.execute(
-                        "UPDATE agents SET codex_thread_id = NULL WHERE id = ? AND room_id = ?",
-                        (agent_id, room_id),
-                    )
-
-            for agent in agents:
-                try:
-                    remove_pi_session_directory(self.settings, agent["id"])
-                except (OSError, ValueError):
-                    raise RequestError(
-                        500,
-                        "A saved Pi session could not be deleted. The chatroom was kept.",
-                    ) from None
-                if agent["pi_session_id"] is not None:
-                    with database(self.settings.db_path) as connection:
-                        connection.execute(
-                            "UPDATE agents SET pi_session_id = NULL WHERE id = ? AND room_id = ?",
-                            (agent["id"], room_id),
-                        )
-
+            # Chatroom never deletes Codex or Pi session files.
             with database(self.settings.db_path) as connection:
                 cursor = connection.execute(
                     "DELETE FROM chatrooms WHERE id = ?", (room_id,)
@@ -2763,7 +2711,22 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                 payload.get("askForApproval", DEFAULT_AGENT_ASK_FOR_APPROVAL)
             ),
             "instructions": self.valid_agent_instructions(payload.get("instructions", "")),
+            "session_id": self.valid_agent_session_id(payload.get("sessionId", "")),
         }
+
+    @staticmethod
+    def valid_agent_session_id(value: Any) -> str | None:
+        # Empty means "start a new session on the next reply".
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise RequestError(400, "Session ID must be text.")
+        if not value.strip():
+            return None
+        session_id = canonical_uuid(value.strip().lower())
+        if session_id is None:
+            raise RequestError(400, "Session ID must be a UUID.")
+        return session_id
 
     @staticmethod
     def valid_agent_instructions(value: Any) -> str:
@@ -3264,6 +3227,11 @@ def run_pi_turn(
     if valid_session_id is None:
         raise ValueError("Invalid saved Pi session id.")
     session_dir = pi_session_directory(settings, agent_id, create=True)
+    if existing_session_id is not None and not any(session_dir.glob(f"*_{valid_session_id}.jsonl")):
+        # The ID was set by hand; continue the session in the directory Pi keeps it in.
+        found = find_pi_session_dir(settings, valid_session_id)
+        if found is not None:
+            session_dir = found
     argv = [
         settings.pi_bin,
         "--approve",
@@ -3481,6 +3449,8 @@ def run_codex_turn(
         sandbox,
         "exec",
         "--ignore-user-config",
+        # CHATROOM_WORKSPACE need not be a Git repository; the sandbox still applies.
+        "--skip-git-repo-check",
         "--json",
         "--cd",
         str(settings.workspace),

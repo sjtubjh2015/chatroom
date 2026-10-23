@@ -33,7 +33,10 @@ def main() -> int:
         sys.stdout.write(json.dumps(event) + "\n")
         sys.stdout.flush()
 
-    emit({"type": "thread.started", "thread_id": str(uuid.uuid4())})
+    args = sys.argv[1:]
+    # Like the real CLI, resume reports the resumed thread's own ID.
+    thread_id = args[args.index("resume") + 1] if "resume" in args else str(uuid.uuid4())
+    emit({"type": "thread.started", "thread_id": thread_id})
     for extra in script.get("events", []):
         emit(extra)
         time.sleep(float(script.get("event_sleep", 0.0)))

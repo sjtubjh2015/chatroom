@@ -76,7 +76,7 @@
               <button id="clearQuoteButton" class="quote-draft-remove" type="button" aria-label="Remove quoted message">×</button>
             </div>
             <div class="composer-box">
-              <textarea id="messageInput" rows="1" maxlength="20000" placeholder="Type @ to choose agents" aria-label="Message chatroom agents"></textarea>
+              <textarea id="messageInput" rows="1" maxlength="20000" placeholder="Type @ to choose agents" aria-label="Message chatroom agents" role="combobox" aria-autocomplete="list" aria-controls="mentionMenu" aria-expanded="false"></textarea>
               <button id="stopButton" class="stop-button" type="button" hidden>Stop all</button>
               <button id="sendButton" class="send-button" type="submit" aria-label="Send message">
                 <span aria-hidden="true">↑</span>
@@ -178,6 +178,11 @@
           </select>
           <p id="agentApprovalHelp" class="room-setting-help"></p>
         </div>
+        </div>
+        <div class="room-setting-field">
+          <label for="agentSessionInput">Session ID</label>
+          <input id="agentSessionInput" name="sessionId" type="text" maxlength="36" autocomplete="off" spellcheck="false" placeholder="New session" aria-describedby="agentSessionHelp">
+          <p id="agentSessionHelp" class="room-setting-help">Leave empty to start a new session, or enter an existing session ID to continue it. A resumed Codex session keeps its original instructions. Chatroom never deletes session files.</p>
         </div>
         <div class="room-setting-field">
           <label for="agentInstructionsInput">Instructions <span id="agentInstructionsParam" class="setting-param"></span></label>

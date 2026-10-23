@@ -795,9 +795,10 @@ button:disabled {
   font-size: 12px;
 }
 
-.mention-option:hover,
-.mention-option:focus-visible {
-  background: #f1f4f8;
+.mention-option:focus-visible,
+.mention-option.is-active {
+  color: #1d3f8f;
+  background: #eaf0fd;
   outline: none;
 }
 

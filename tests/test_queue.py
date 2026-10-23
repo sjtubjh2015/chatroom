@@ -106,6 +106,7 @@ class ServerTestCase(unittest.TestCase):
             codex_bin=str(FAKE_CODEX),
             pi_bin=str(FAKE_PI),
             agent_timeout_seconds=60,
+            pi_sessions_root=root / "pi-sessions",
         )
         server.initialize_database(self.settings)
         self.httpd = server.ChatroomServer(("127.0.0.1", self.port), self.settings)
@@ -852,6 +853,67 @@ class ActivityTestCase(ServerTestCase):
         pending = [m for m in reader.of_type("snapshot")[0]["messages"] if m["status"] == "pending"]
         self.assertEqual(len(pending), 1)
         self.assertIn(pending[0]["activity"]["kind"], {"tool", "writing"})
+
+
+class SessionIdTestCase(ServerTestCase):
+    SID = "01a1626d-ba4e-7a70-a0b6-7c41735d2dad"
+
+    def detail(self, room):
+        return {a["name"]: a for a in self.call("GET", f"/api/rooms/{room}")[1]["agents"]}
+
+    def pi_runs(self):
+        lines = self.pi_log_path.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line]
+
+    def test_codex_session_id_crud_and_resume(self):
+        room = self.create_room()
+        agent = self.create_agent(room, "alice", sessionId=self.SID.upper())
+        self.assertEqual(self.detail(room)["alice"]["sessionId"], self.SID)
+        self.post(room, "@alice hi")
+        self.wait_idle(room)
+        (start,), _ = self.runs("alice")
+        self.assertEqual(start["argv"][-3:], ["resume", self.SID, "-"])
+        self.assertIn("--skip-git-repo-check", start["argv"])
+        other = "11111111-1111-4111-8111-111111111111"
+        status, body, _ = self.call("PATCH", f"/api/agents/{agent}", {"sessionId": other})
+        self.assertEqual((status, body["sessionId"]), (200, other))
+        status, body, _ = self.call("PATCH", f"/api/agents/{agent}", {"sessionId": ""})
+        self.assertEqual((status, body["sessionId"]), (200, None))
+
+    def test_pi_session_id_found_in_pis_own_store(self):
+        pi_dir = Path(self.tmp.name) / "pi-sessions" / "--Users-me-proj--"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / f"2026-07-13T08-34-53-615Z_{self.SID}.jsonl").write_text("{}\n")
+        room = self.create_room()
+        self.create_agent(room, "pia", runtime="pi", sessionId=self.SID)
+        self.post(room, "@pia hi")
+        self.wait_idle(room)
+        (run,) = self.pi_runs()
+        argv = run["argv"]
+        self.assertEqual(argv[argv.index("--session-dir") + 1], str(pi_dir))
+        self.assertEqual(argv[argv.index("--session-id") + 1], self.SID)
+
+    def test_session_id_validation_and_uniqueness(self):
+        room = self.create_room()
+        status, body, _ = self.call("POST", f"/api/rooms/{room}/agents", {"name": "a", "sessionId": "nope"})
+        self.assertEqual(status, 400)
+        self.create_agent(room, "alice", sessionId=self.SID)
+        status, body, _ = self.call("POST", f"/api/rooms/{room}/agents", {"name": "bob", "sessionId": self.SID})
+        self.assertEqual((status, body["error"]), (409, server.SESSION_TAKEN))
+
+    def test_session_files_are_never_deleted(self):
+        room = self.create_room()
+        codex = self.create_agent(room, "alice")
+        pi = self.create_agent(room, "pia", runtime="pi")
+        self.post(room, "@alice @pia hi")
+        self.wait_idle(room)
+        pi_dir = self.data_dir / "pi_sessions" / pi
+        self.assertTrue(pi_dir.is_dir())
+        self.call("PATCH", f"/api/agents/{codex}", {"runtime": "pi"})
+        self.call("DELETE", f"/api/agents/{pi}")
+        self.call("DELETE", f"/api/rooms/{room}")
+        self.assertTrue(pi_dir.is_dir())
+        self.assertFalse(any(e["argv"][:1] == ["delete"] for e in self.log() if e["event"] == "start"))
 
 
 class MigrationTestCase(unittest.TestCase):

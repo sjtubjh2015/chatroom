@@ -36,12 +36,12 @@ Tips:
 
 ## Features
 
-- Create, rename, configure, and delete chatrooms. Deleting a chatroom also deletes its messages, agent settings, and saved CLI sessions.
+- Create, rename, configure, and delete chatrooms. Deleting a chatroom also deletes its messages and agent settings; CLI session files are kept.
 - Chatroom names are unique (case-insensitive) and cannot be `.` or `..`. Each room's page is at `/rooms/<name>`, which you can bookmark or share; the URL follows renames. Duplicate names in older data are renamed to `name (2)` and so on at startup.
 - Templates are available when creating a chatroom and only provide defaults: the room settings and every agent setting (name, runtime, model, reasoning effort, sandbox, approval, Instructions) can be edited in the dialog, and agents can be added or removed (up to 16). You can also add agents when creating a room without a template. Built-in templates:
   - `Orchestrator + 2 workers`: `@orchestrator` (reasoning `high` by default) splits the task and assigns it to `@worker-1` / `@worker-2` in the same reply so they work in parallel. Workers report back to `@orchestrator`, which summarizes for the user once all reports are in. The room's follow-up limit defaults to 20. Start with `@orchestrator <task>`.
   - `Coder + tester + reviewer`: `@coder` implements the change and hands off to `@tester`. The tester runs the build and tests and adds tests (test files only); failures go back to the coder, passes go to `@reviewer`. The reviewer (read-only, reasoning `high` by default) gives numbered findings marked blocking or non-blocking; blocking findings go back to the coder, otherwise it summarizes for the user. Every handoff must carry its own context because agents cannot see the chat history. By default the coder and tester use the `workspace-write` sandbox and can modify files in `CHATROOM_WORKSPACE`; the follow-up limit defaults to 30 and each message can mention at most 2 agents. Start with `@coder <request>`.
-- Add, rename, and remove any number of agents in each chatroom.
+- Add, rename, and remove any number of agents in each chatroom. Each agent's **Session ID** can be viewed and set: leave it empty to start a new session, or enter an existing Codex or Pi session ID to continue that session (earlier history is not copied into the chat). A resumed Codex session keeps the instructions it was created with.
 - Each agent uses the Codex or Pi runtime with its own session. Model (leave empty to use the CLI's own default model) and reasoning effort / thinking level (default `medium`) are set per agent; Codex agents also have their own sandbox and approval mode. Agent names only need to be unique within a chatroom.
 - Each agent can have Instructions (up to 8000 characters) for roles, rules, and anything else that must stay in effect across many turns:
   - Pi: appended to the system prompt as text with `--append-system-prompt` on every reply. Edits apply from the next reply without resetting the session. Note: Pi reads a value that happens to be an existing file path as that file's contents, so Instructions should not be just a file path.
@@ -55,7 +55,7 @@ Tips:
 - Each room streams every agent's reply in real time over one SSE event stream. Each reply can be up to 1,000,000 characters and is subject to the per-reply timeout. After a refresh, the room named in the URL is opened (falling back to the most recently visited room) and in-progress replies keep streaming.
 - "Stop all" terminates the room's running Codex / Pi processes and drops all queued messages; partial output is kept and marked as stopped. Deleting an agent clears its queue first.
 - Queues live only in memory; on restart, running replies are marked as failed and queued messages are dropped without a trace in the chat.
-- Messages and session IDs are stored in local SQLite. Removing an agent deletes its Codex or Pi session files but keeps its existing messages in the room.
+- Messages and session IDs are stored in local SQLite. Chatroom never deletes Codex or Pi session files: removing an agent or a chatroom only removes Chatroom's own records.
 - Codex agents use a read-only sandbox and never wait for approval by default; this can be changed per agent to `workspace-write` or `danger-full-access`. Pi agents use Pi's configured tools and extensions and can read and write files and run commands with the permissions of the account running Chatroom.
 - No third-party Python packages and no build step. Agent replies are rendered as Markdown in the browser with two vendored libraries in `static/vendor/` — [marked](https://github.com/markedjs/marked) (MIT) and [DOMPurify](https://github.com/cure53/DOMPurify) (MPL-2.0 OR Apache-2.0); see `static/vendor/README.md` for versions.
 
@@ -95,7 +95,7 @@ The server has no sign-in and only binds to the local loopback address.
 ## Data and permissions
 
 - The SQLite file is readable and writable only by the current user. The default data directory is `chatroom/data/`, which is in `.gitignore`.
-- Room messages stay in SQLite until the chatroom is deleted in the app or the data directory is cleaned up manually. Deleting a chatroom also deletes its Codex sessions and the Pi sessions under `data/pi_sessions/`; the Codex CLI may still keep other session records according to its own configuration.
+- Room messages stay in SQLite until the chatroom is deleted in the app or the data directory is cleaned up manually. Session files under `~/.codex/sessions`, `~/.pi/agent/sessions`, and `data/pi_sessions/` are never deleted by Chatroom.
 - The local session uses an HttpOnly, SameSite cookie and a CSRF token; only local Host headers are accepted.
 - Codex agents run `codex exec --json --ignore-user-config` in `CHATROOM_WORKSPACE`. Sandbox (`read-only` / `workspace-write` / `danger-full-access`) and approval (`never` / `on-request`) are set per agent and default to `read-only` + `never`. `danger-full-access` has no sandbox restrictions and runs with the permissions of the account that started Chatroom.
 - Pi agents run `pi --mode json` in `CHATROOM_WORKSPACE`; Pi's tools, extensions, and commands run with the permissions of the account that started Chatroom.
