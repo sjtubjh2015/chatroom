@@ -1497,3 +1497,77 @@ button:disabled {
 .message-actions {
   gap: 12px;
 }
+
+/* ---- sidebar room status ---- */
+
+.room-open {
+  gap: 8px;
+}
+
+.room-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.room-status {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: #667085;
+  font-size: 10.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.room-status::before {
+  content: "";
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #98a2b3;
+}
+
+.room-status[data-kind="running"] {
+  color: #1d4ed8;
+}
+
+.room-status[data-kind="running"]::before {
+  background: #2563eb;
+  animation: activity-pulse 1.4s ease-in-out infinite;
+}
+
+.room-status[data-kind="error"] {
+  color: #b42318;
+}
+
+.room-status[data-kind="error"]::before {
+  background: #f04438;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-status[data-kind="running"]::before {
+    animation: none;
+  }
+}
+
+.room-row.has-unread .room-name {
+  color: #1f2733;
+  font-weight: 650;
+}
+
+.room-unread {
+  display: inline-grid;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  place-items: center;
+  color: #fff;
+  background: var(--accent);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}

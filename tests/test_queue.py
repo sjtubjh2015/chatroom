@@ -212,6 +212,62 @@ class ServerTestCase(unittest.TestCase):
 
 class QueueTestCase(ServerTestCase):
 
+    def test_room_list_reports_live_status(self):
+        self.set_script({"alice": {"sleep": 1.5}, "bob": {"exit": 1}})
+        room = self.create_room()
+        self.create_agent(room, "alice")
+        self.create_agent(room, "bob")
+
+        def listed():
+            return next(r for r in self.call("GET", "/api/rooms")[1]["rooms"] if r["id"] == room)
+
+        self.assertEqual((listed()["activeCount"], listed()["lastReplyStatus"]), (0, None))
+        self.post(room, "@alice one")
+        self.post(room, "@alice two")
+        wait_for(lambda: self.runs("alice")[0])
+        self.assertEqual((listed()["activeCount"], listed()["queuedCount"]), (2, 1))
+        self.wait_idle(room)
+        self.assertEqual((listed()["activeCount"], listed()["lastReplyStatus"]), (0, "complete"))
+        self.post(room, "@bob fail")
+        self.wait_idle(room)
+        self.assertEqual(listed()["lastReplyStatus"], "error")
+
+    def test_unread_count_and_read_marker(self):
+        self.set_script({"alice": {"reply": "hi"}, "bob": {"sleep": 2.0}})
+        room = self.create_room()
+        self.create_agent(room, "alice")
+        self.create_agent(room, "bob")
+
+        def unread():
+            return next(r for r in self.call("GET", "/api/rooms")[1]["rooms"] if r["id"] == room)["unreadCount"]
+
+        self.assertEqual(unread(), 0)
+        self.post(room, "@alice one")
+        self.post(room, "@alice two")
+        self.wait_idle(room)
+        self.assertEqual(unread(), 2)
+        rows = self.assistant_messages(room)
+        status, _, _ = self.call("POST", f"/api/rooms/{room}/read", {"messageId": rows[0]["id"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(unread(), 1)
+        # The marker never moves backwards and is capped at the newest message.
+        self.call("POST", f"/api/rooms/{room}/read", {"messageId": 0})
+        self.assertEqual(unread(), 1)
+        self.call("POST", f"/api/rooms/{room}/read", {"messageId": 10**12})
+        self.assertEqual(unread(), 0)
+        self.post(room, "@alice three")
+        self.wait_idle(room)
+        self.assertEqual(unread(), 1)
+        # Running replies are not unread until they finish.
+        self.call("POST", f"/api/rooms/{room}/read", {"messageId": 10**12})
+        self.post(room, "@bob slow")
+        wait_for(lambda: self.runs("bob")[0])
+        self.assertEqual(unread(), 0)
+        self.wait_idle(room)
+        self.assertEqual(unread(), 1)
+        for bad in ({}, {"messageId": "1"}, {"messageId": -1}, {"messageId": 1, "x": 1}):
+            self.assertEqual(self.call("POST", f"/api/rooms/{room}/read", bad)[0], 400, bad)
+
     def test_post_returns_202_with_user_message_only(self):
         self.set_script({"alice": {"reply": "hello", "sleep": 0.3}})
         room = self.create_room()
@@ -917,6 +973,27 @@ class SessionIdTestCase(ServerTestCase):
 
 
 class MigrationTestCase(unittest.TestCase):
+    def test_read_marker_backfill_marks_history_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp).resolve()
+            settings = server.Settings(
+                host="127.0.0.1", port=1, workspace=data, data_dir=data,
+                db_path=data / "chatroom.sqlite3", codex_bin="/usr/bin/true", pi_bin=None,
+                agent_timeout_seconds=60,
+            )
+            server.initialize_database(settings)
+            with sqlite3.connect(settings.db_path) as connection:
+                connection.execute("INSERT INTO chatrooms (id, name, created_at, updated_at) VALUES ('r', 'R', 1, 1)")
+                connection.execute(
+                    "INSERT INTO messages (room_id, role, author_name, content, status, created_at) "
+                    "VALUES ('r', 'assistant', 'a', 'x', 'complete', 1)"
+                )
+                connection.execute("ALTER TABLE chatrooms DROP COLUMN last_read_message_id")
+            server.initialize_database(settings)
+            with sqlite3.connect(settings.db_path) as connection:
+                marker = connection.execute("SELECT last_read_message_id FROM chatrooms").fetchone()[0]
+            self.assertEqual(marker, 1)
+
     def test_agent_effort_constraint_gains_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "chatroom.sqlite3"

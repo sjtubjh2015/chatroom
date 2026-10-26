@@ -19,6 +19,7 @@ const state = {
   pendingScrollTop: null,
   liveEntries: new Map(),
   activityTimer: null,
+  readMarkers: new Map(),
   agentFilter: null,
   historyBefore: null,
   hasMore: false,
@@ -271,6 +272,27 @@ function renderRooms() {
     name.className = "room-name";
     name.textContent = room.name;
     openButton.append(name);
+    const unread = isRoomOnScreen(room.id) ? 0 : Number(room.unreadCount) || 0;
+    if (unread > 0) {
+      row.classList.add("has-unread");
+    }
+    const status = roomStatus(room);
+    if (status) {
+      const badge = document.createElement("span");
+      badge.className = "room-status";
+      badge.dataset.kind = status.kind;
+      badge.textContent = status.text;
+      badge.title = status.title;
+      openButton.append(badge);
+    }
+    if (unread > 0) {
+      const count = document.createElement("span");
+      count.className = "room-unread";
+      count.textContent = unread > 99 ? "99+" : String(unread);
+      count.title = unread + (unread === 1 ? " unread reply" : " unread replies");
+      count.setAttribute("aria-label", count.title);
+      openButton.append(count);
+    }
 
     const renameButton = document.createElement("button");
     renameButton.className = "room-action";
@@ -290,6 +312,115 @@ function renderRooms() {
     row.append(openButton, renameButton, deleteButton);
     ui.roomList.append(row);
   }
+}
+
+// ---- sidebar room status ----
+
+const ROOM_STATUS_POLL_MS = 4000;
+
+function roomStatus(room) {
+  const active = Number(room.activeCount) || 0;
+  const queued = Math.min(Number(room.queuedCount) || 0, active);
+  const running = active - queued;
+  if (running > 0) {
+    return {
+      kind: "running",
+      text: running + " running" + (queued ? " +" + queued : ""),
+      title: running + " replies running" + (queued ? ", " + queued + " queued" : ""),
+    };
+  }
+  if (queued > 0) {
+    return { kind: "queued", text: queued + " queued", title: queued + " replies queued" };
+  }
+  if (room.lastReplyStatus === "error") {
+    return { kind: "error", text: "failed", title: "The latest reply failed" };
+  }
+  return null;
+}
+
+// ---- unread tracking ----
+
+function isRoomOnScreen(roomId) {
+  return roomId === state.activeRoomId && document.visibilityState === "visible";
+}
+
+let readTimer = null;
+
+function scheduleMarkRead() {
+  if (readTimer !== null) {
+    return;
+  }
+  readTimer = window.setTimeout(() => {
+    readTimer = null;
+    markActiveRoomRead();
+  }, 400);
+}
+
+function markActiveRoomRead() {
+  const roomId = state.activeRoomId;
+  if (!roomId || !isRoomOnScreen(roomId) || !state.snapshotLoaded) {
+    return;
+  }
+  // Read up to the newest finished reply, but never past a reply still running,
+  // so a reply that finishes after you leave still counts as unread.
+  let maxDone = 0;
+  let minPending = Infinity;
+  for (const card of ui.messages.querySelectorAll(".message-card")) {
+    const id = Number(card.dataset.messageId) || 0;
+    if (card.dataset.status === "pending") {
+      minPending = Math.min(minPending, id);
+    } else {
+      maxDone = Math.max(maxDone, id);
+    }
+  }
+  const marker = Math.min(maxDone, minPending - 1);
+  const room = state.rooms.find((item) => item.id === roomId);
+  if (marker <= (state.readMarkers.get(roomId) || 0)) {
+    return;
+  }
+  state.readMarkers.set(roomId, marker);
+  if (room && room.unreadCount) {
+    room.unreadCount = 0;
+    renderRooms();
+  }
+  request("/api/rooms/" + encodeURIComponent(roomId) + "/read", {
+    method: "POST",
+    body: JSON.stringify({ messageId: marker }),
+  }).catch(() => state.readMarkers.delete(roomId));
+}
+
+async function refreshRoomStatus() {
+  try {
+    const result = await request("/api/rooms");
+    const byId = new Map(result.rooms.map((room) => [room.id, room]));
+    let changed = false;
+    for (const room of state.rooms) {
+      const fresh = byId.get(room.id);
+      if (!fresh) {
+        continue;
+      }
+      for (const key of ["activeCount", "queuedCount", "lastReplyStatus", "unreadCount"]) {
+        if (room[key] !== fresh[key]) {
+          room[key] = fresh[key];
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      renderRooms();
+    }
+    scheduleMarkRead();
+  } catch (_error) {
+    // The next poll retries.
+  }
+}
+
+function startRoomStatusPolling() {
+  window.setInterval(() => {
+    if (document.visibilityState === "visible" && state.rooms.length) {
+      refreshRoomStatus();
+    }
+  }, ROOM_STATUS_POLL_MS);
 }
 
 function renderAgents() {
@@ -512,6 +643,7 @@ function handleRoomEvent(roomId, data) {
     case "message":
       if (data.message) {
         upsertMessage(data.message, true);
+        scheduleMarkRead();
       }
       break;
     case "delta":
@@ -545,6 +677,11 @@ function handleRoomEvent(roomId, data) {
   }
 }
 
+document.addEventListener("visibilitychange", () => {
+  renderRooms();
+  scheduleMarkRead();
+});
+
 function applySnapshot(data) {
   const followLatest = !state.snapshotLoaded || isMessagesNearBottom();
   for (const message of data.messages || []) {
@@ -565,12 +702,19 @@ function applySnapshot(data) {
     scrollToLatest();
   }
   setActiveCount(data.activeCount, data.queuedCount);
+  scheduleMarkRead();
 }
 
 function setActiveCount(value, queued) {
   const count = Number.isSafeInteger(value) && value > 0 ? value : 0;
   state.activeCount = count;
   state.queuedCount = Number.isSafeInteger(queued) && queued > 0 ? Math.min(queued, count) : 0;
+  const room = state.rooms.find((item) => item.id === state.activeRoomId);
+  if (room && (room.activeCount !== state.activeCount || room.queuedCount !== state.queuedCount)) {
+    room.activeCount = state.activeCount;
+    room.queuedCount = state.queuedCount;
+    renderRooms();
+  }
   if (count === 0) {
     state.stopRequested = false;
   }
@@ -2072,4 +2216,5 @@ window.addEventListener("popstate", () => {
   });
 });
 
+startRoomStatusPolling();
 initialize();

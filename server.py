@@ -659,7 +659,8 @@ def initialize_database(settings: Settings) -> None:
                 max_agent_fanout INTEGER NOT NULL DEFAULT 4
                     CHECK (max_agent_fanout BETWEEN 1 AND 16),
                 max_agent_chat_turns INTEGER NOT NULL DEFAULT 8
-                    CHECK (max_agent_chat_turns >= 0)
+                    CHECK (max_agent_chat_turns >= 0),
+                last_read_message_id INTEGER NOT NULL DEFAULT 0
             )"""
         )
         room_columns = {
@@ -674,6 +675,12 @@ def initialize_database(settings: Settings) -> None:
             connection.execute(
                 "ALTER TABLE chatrooms ADD COLUMN max_agent_chat_turns INTEGER NOT NULL "
                 "DEFAULT 8 CHECK (max_agent_chat_turns >= 0)"
+            )
+        backfill_read_marker = "last_read_message_id" not in room_columns
+        if backfill_read_marker:
+            # Highest message ID the user has seen in the room; drives the unread badge.
+            connection.execute(
+                "ALTER TABLE chatrooms ADD COLUMN last_read_message_id INTEGER NOT NULL DEFAULT 0"
             )
         existing_tables = {
             row[0]
@@ -850,6 +857,12 @@ def initialize_database(settings: Settings) -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at)"
         )
+        if backfill_read_marker:
+            # Existing history counts as read, so upgrading does not flag every room.
+            connection.execute(
+                "UPDATE chatrooms SET last_read_message_id = COALESCE("
+                "(SELECT MAX(id) FROM messages WHERE messages.room_id = chatrooms.id), 0)"
+            )
         connection.execute(
             "UPDATE messages SET content = ?, status = 'error' WHERE status = 'pending'",
             (GENERIC_AGENT_ERROR,),
@@ -1934,13 +1947,21 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                               chatrooms.updated_at, chatrooms.max_agent_fanout,
                               chatrooms.max_agent_chat_turns,
                               COUNT(DISTINCT agents.id) AS agent_count,
-                              COUNT(DISTINCT messages.id) AS message_count
+                              COUNT(DISTINCT messages.id) AS message_count,
+                              (SELECT last.status FROM messages AS last
+                                WHERE last.room_id = chatrooms.id AND last.role = 'assistant'
+                                ORDER BY last.id DESC LIMIT 1) AS last_reply_status,
+                              (SELECT COUNT(*) FROM messages AS fresh
+                                WHERE fresh.room_id = chatrooms.id AND fresh.role = 'assistant'
+                                  AND fresh.status <> 'pending'
+                                  AND fresh.id > chatrooms.last_read_message_id) AS unread_count
                        FROM chatrooms
                        LEFT JOIN agents ON agents.room_id = chatrooms.id
                        LEFT JOIN messages ON messages.room_id = chatrooms.id
                        GROUP BY chatrooms.id
                        ORDER BY chatrooms.updated_at DESC, chatrooms.id ASC"""
                 ).fetchall()
+            server = self.chatroom_server
             self.send_json(
                 200,
                 {
@@ -1954,6 +1975,13 @@ class ChatroomHandler(BaseHTTPRequestHandler):
                             "updatedAt": iso_timestamp(row["updated_at"]),
                             "agentCount": row["agent_count"],
                             "messageCount": row["message_count"],
+                            # Live status for the sidebar: running and queued replies,
+                            # plus how the latest reply ended.
+                            "activeCount": server.active_count(row["id"]),
+                            "queuedCount": server.queued_in_room(row["id"]),
+                            "lastReplyStatus": row["last_reply_status"],
+                            # Finished agent replies newer than the room's read marker.
+                            "unreadCount": row["unread_count"],
                         }
                         for row in rows
                     ]
@@ -2135,6 +2163,13 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             if room_id is None:
                 raise RequestError(404, "Chatroom not found.")
             self.create_agent(room_id)
+            return
+        match = re.fullmatch(r"/api/rooms/([0-9a-fA-F-]{36})/read", path)
+        if match:
+            room_id = canonical_uuid(match.group(1))
+            if room_id is None:
+                raise RequestError(404, "Chatroom not found.")
+            self.mark_room_read(room_id)
             return
         match = re.fullmatch(r"/api/rooms/([0-9a-fA-F-]{36})/stop", path)
         if match:
@@ -2790,6 +2825,24 @@ class ChatroomHandler(BaseHTTPRequestHandler):
             ).fetchone()
         if room is None:
             raise RequestError(404, "Chatroom not found.")
+
+    def mark_room_read(self, room_id: str) -> None:
+        self.require_session(csrf=True)
+        payload = self.read_json_body()
+        message_id = payload.get("messageId") if set(payload) == {"messageId"} else None
+        if type(message_id) is not int or message_id < 0 or message_id > 9_223_372_036_854_775_807:
+            raise RequestError(400, "Invalid read marker.")
+        with database(self.settings.db_path) as connection:
+            # The marker only moves forward, so a stale tab cannot mark new replies unread.
+            cursor = connection.execute(
+                "UPDATE chatrooms SET last_read_message_id = MAX(last_read_message_id, "
+                "MIN(?, COALESCE((SELECT MAX(id) FROM messages WHERE room_id = ?), 0))) "
+                "WHERE id = ?",
+                (message_id, room_id, room_id),
+            )
+            if cursor.rowcount == 0:
+                raise RequestError(404, "Chatroom not found.")
+        self.send_json(200, {"read": True})
 
     def stop_room_work(self, room_id: str) -> None:
         self.require_session(csrf=True)
